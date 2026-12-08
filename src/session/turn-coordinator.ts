@@ -60,6 +60,7 @@ import {
 	type BridgeConfig,
 	resolveAgyAppDataDir,
 	resolveEffectiveFlags,
+	resolvePiAgentDir,
 	type ToolMode,
 } from "../config.ts";
 import { AgyActivityWatcher } from "../background/activity-watcher.ts";
@@ -111,6 +112,15 @@ import {
 	snapshotTurnStepWatermark,
 } from "./agy-turn-outcome.ts";
 import { prepareCustomizationMount } from "./customization-mounter.ts";
+import {
+	isEarlySteerCandidate,
+	makeQueuedSteer,
+	partitionDeliveredSteers,
+	readPiSteeringMode,
+	withoutDelivered,
+	type PiSteeringMode,
+	type QueuedSteer,
+} from "./early-steer.ts";
 import { agyHasPendingWork } from "./idle-release.ts";
 import {
 	buildDetachedToolResultBlocks,
@@ -136,6 +146,13 @@ const QUOTA_EXCEEDED_ERROR = ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX;
 const DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_STEER_YIELD_QUIET_MS = 300;
 const STEER_YIELD_MIN_DELAY_MS = 20;
+/**
+ * The first early-steer check waits this long after the `input` event so that later input
+ * handlers and Pi's own queueing finish first. Retries cover the moment when Pi starts a
+ * mirror tool just before its stream step counts as ended.
+ */
+const EARLY_STEER_RETRY_MS = 25;
+const EARLY_STEER_RETRY_ATTEMPTS = 40;
 
 class PromptInactivityTimeoutError extends Error {
 	constructor() {
@@ -413,6 +430,8 @@ interface ManagedSessionLedger {
 	activePump?: ActiveTurnPump;
 	/** In-flight `session/prompt` RPC promise for this session (updated when a native ACP steer supersedes it). */
 	inFlightPrompt?: Promise<void>;
+	/** The steer sent to agy while Pi ran a mirror tool; Pi's own copy is skipped at the next step. */
+	earlySentSteers?: QueuedSteer[];
 	/** Fork (idle-release.ts): last prompt or update from agy on this session. */
 	lastActivityAtMs: number;
 	/** Fork (idle-release.ts): transcript digest of the last turn anchor written for this session. */
@@ -479,6 +498,24 @@ export class TurnCoordinator {
 	private promptInactivityTimeoutMs = DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS;
 	private steerYieldQuietMs = DEFAULT_STEER_YIELD_QUIET_MS;
 	private readonly pendingSteerInputs = new Map<string, () => boolean>();
+	/** Typed steers per Pi session that Pi has not delivered yet and agy has not received. */
+	private readonly queuedSteers = new Map<string, QueuedSteer[]>();
+	/** Pi's `hasPendingMessages` per session: an early steer goes out only while Pi still holds its copy. */
+	private readonly earlySteerPendingChecks = new Map<string, () => boolean>();
+	private readonly earlySteerTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	/**
+	 * Sessions where Pi holds a steer that does not go early (an image, a `/` or `!` text, or one
+	 * typed before agy's turn started). An early steer would overtake it, so early sends wait
+	 * for the next step boundary, where Pi delivers it.
+	 */
+	private readonly steerOrderBlocked = new Set<string>();
+	private steeringModeReader: () => PiSteeringMode = () =>
+		readPiSteeringMode(
+			resolvePiAgentDir(),
+			this.activeContext?.cwd,
+			// Pi's own default when a runtime gives no trust check.
+			this.activeContext?.isProjectTrusted?.() ?? true,
+		);
 	private activeDialogDepth = 0;
 	/** Fork (idle-release.ts): `streamSimple` calls that have not finished yet. */
 	private activeStreamSteps = 0;
@@ -492,6 +529,10 @@ export class TurnCoordinator {
 		this.pi = pi;
 		this.processManager = processManager;
 		this.mirrorBroker = mirrorBroker;
+		this.mirrorBroker.setExecuteStartListener((agySessionId) => {
+			const ledger = this.ledgersByAgyId.get(agySessionId);
+			if (ledger) this.flushQueuedSteersEarly(ledger);
+		});
 		this.currentConfig = enforceThinClientPolicy(initialConfig);
 		this.httpMcpBridge = new LocalHttpMcpBridge(initialConfig.mcpHoldLimitMs);
 
@@ -767,16 +808,146 @@ export class TurnCoordinator {
 	notifySteerInputQueued(
 		piSessionId: string | undefined,
 		hasPendingMessages: () => boolean,
+		input?: { text: string; images?: readonly ImageContent[] },
 	): void {
 		const key = this.resolveCurrentPiSessionKey(piSessionId);
 		this.pendingSteerInputs.set(key, hasPendingMessages);
 		const ledger = this.ledgers.get(key);
+		const goesEarly =
+			Boolean(input && ledger?.activePump) && isEarlySteerCandidate(input?.text ?? "", input?.images?.length ?? 0);
+		this.earlySteerPendingChecks.set(key, hasPendingMessages);
+		if (!goesEarly) this.steerOrderBlocked.add(key);
 		if (!ledger || ledger.toolMode !== "agy-tools") return;
+		if (input && goesEarly) {
+			this.queuedSteers.set(key, [...(this.queuedSteers.get(key) ?? []), makeQueuedSteer(input.text)]);
+			this.scheduleEarlySteerFlush(ledger, EARLY_STEER_RETRY_ATTEMPTS);
+		}
 		const pump = ledger.activePump;
 		if (!pump || pump.finished || this.activeStreamSteps <= 0) return;
 		pump.pendingSteerYield = true;
 		pump.hasPendingSteerMessages = hasPendingMessages;
 		this.scheduleSteerYieldCheck(ledger, pump, STEER_YIELD_MIN_DELAY_MS);
+	}
+
+	/**
+	 * Sends typed steers to agy while Pi runs a mirror tool. Pi itself delivers them only when
+	 * the tool ends, which for a long foreground command can be minutes later; agy acp acts on
+	 * a second `session/prompt` at once and keeps the command running. While a stream step
+	 * runs, Pi reaches its own boundary (or the steer yield ends a background wait) instead.
+	 */
+	/** Tests replace how Pi's `steeringMode` is read. */
+	setSteeringModeReader(reader: () => PiSteeringMode): void {
+		this.steeringModeReader = reader;
+	}
+
+	/** Sends a queued steer when Pi starts a mirror tool, if one is waiting. */
+	private flushQueuedSteersEarly(ledger: ManagedSessionLedger): void {
+		this.scheduleEarlySteerFlush(ledger, EARLY_STEER_RETRY_ATTEMPTS);
+	}
+
+	private scheduleEarlySteerFlush(ledger: ManagedSessionLedger, attemptsLeft: number): void {
+		const key = ledger.piSessionKey;
+		const pending = this.earlySteerTimers.get(key);
+		if (pending !== undefined) clearTimeout(pending);
+		if (!this.queuedSteers.get(key)?.length || attemptsLeft <= 0) {
+			this.earlySteerTimers.delete(key);
+			return;
+		}
+		const timer = setTimeout(() => {
+			this.earlySteerTimers.delete(key);
+			if (this.trySendQueuedSteerEarly(ledger)) return;
+			if (this.mirrorBroker.hasExecutingCalls(ledger.agySessionId)) {
+				this.scheduleEarlySteerFlush(ledger, attemptsLeft - 1);
+			}
+		}, EARLY_STEER_RETRY_MS);
+		timer.unref?.();
+		this.earlySteerTimers.set(key, timer);
+	}
+
+	/**
+	 * Sends the oldest queued steer to agy while Pi waits on a mirror tool. Pi itself delivers
+	 * it only when the tool ends; agy acp reads a second `session/prompt` at its next model call
+	 * and keeps the running command. Guards keep Pi's copy and this record in step:
+	 * - one early steer at a time, until Pi's copy of it arrives;
+	 * - only while Pi still holds the message (an input handler can drop it). Pi's
+	 *   `hasPendingMessages` also counts follow-ups, so a dropped steer with a follow-up queued
+	 *   still goes out; that needs a later input handler that drops text, which none here does;
+	 * - not while Pi holds an older steer that cannot go early (steerOrderBlocked);
+	 * - only with Pi's `steeringMode` "all", so the next step boundary delivers Pi's copy.
+	 */
+	private trySendQueuedSteerEarly(ledger: ManagedSessionLedger): boolean {
+		const key = ledger.piSessionKey;
+		const queued = this.queuedSteers.get(key);
+		if (!queued || queued.length === 0) return false;
+		if (ledger.earlySentSteers?.length) return false;
+		if (this.steerOrderBlocked.has(key)) return false;
+		const pump = ledger.activePump;
+		if (ledger.toolMode !== "agy-tools" || !ledger.conn.isAlive || !pump || pump.finished) return false;
+		if (this.activeStreamSteps > 0 || this.activeDialogDepth > 0) return false;
+		if (!this.mirrorBroker.hasExecutingCalls(ledger.agySessionId)) return false;
+		const piStillHoldsIt = this.earlySteerPendingChecks.get(key);
+		if (!piStillHoldsIt || !piStillHoldsIt()) {
+			this.queuedSteers.delete(key);
+			return false;
+		}
+		if (this.steeringModeReader() !== "all") return false;
+		const [steer, ...rest] = queued;
+		this.startTrackedSessionPrompt(ledger, pump, {
+			sessionId: ledger.agySessionId,
+			prompt: [...steer.blocks],
+		});
+		pump.accountedOutputTokens = 0;
+		pump.intermediateStepCount = 0;
+		pump.lastAccountedWindowUsed = undefined;
+		pump.hasSqliteGenTelemetry = false;
+		pump.lastStepUsedSlicePool = false;
+		ledger.pendingGenSlicePool = undefined;
+		ledger.earlySentSteers = [steer];
+		if (rest.length > 0) {
+			this.queuedSteers.set(key, rest);
+		} else {
+			this.queuedSteers.delete(key);
+		}
+		return true;
+	}
+
+	/**
+	 * Pi's user messages at a step boundary minus the steer agy already got early. The record
+	 * is cleared here even without a match: with steeringMode "all" this boundary carries Pi's
+	 * copy, so no match means an input transform changed the text, and a duplicate is better
+	 * than skipping a later, different message.
+	 */
+	private takeUnsentSteers(ledger: ManagedSessionLedger, delivered: UserMessage[]): UserMessage[] {
+		if (delivered.length === 0) return delivered;
+		const { unsent } = partitionDeliveredSteers(delivered, ledger.earlySentSteers ?? []);
+		ledger.earlySentSteers = undefined;
+		// The blocking steer came with this boundary unless Pi still holds a message, for example
+		// one typed while this step started; then the block stays until the turn ends.
+		const piStillHolds = this.earlySteerPendingChecks.get(ledger.piSessionKey);
+		if (!piStillHolds || !piStillHolds()) this.steerOrderBlocked.delete(ledger.piSessionKey);
+		const queued = this.queuedSteers.get(ledger.piSessionKey);
+		if (queued) {
+			const left = withoutDelivered(queued, unsent);
+			if (left.length > 0) {
+				this.queuedSteers.set(ledger.piSessionKey, left);
+			} else {
+				this.queuedSteers.delete(ledger.piSessionKey);
+			}
+		}
+		return unsent;
+	}
+
+	private forgetQueuedSteers(ledger: ManagedSessionLedger): void {
+		this.pendingSteerInputs.delete(ledger.piSessionKey);
+		this.queuedSteers.delete(ledger.piSessionKey);
+		this.earlySteerPendingChecks.delete(ledger.piSessionKey);
+		this.steerOrderBlocked.delete(ledger.piSessionKey);
+		ledger.earlySentSteers = undefined;
+		const timer = this.earlySteerTimers.get(ledger.piSessionKey);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			this.earlySteerTimers.delete(ledger.piSessionKey);
+		}
 	}
 
 	/** Whether the agy process serving this conversation is still running. */
@@ -796,7 +967,7 @@ export class TurnCoordinator {
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
 		this.clearSteerYieldTimer(ledger.activePump);
-		this.pendingSteerInputs.delete(ledger.piSessionKey);
+		this.forgetQueuedSteers(ledger);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
 		if (maxStep >= 0) {
 			ledger.lastTurnEndStepIdx = Math.max(ledger.lastTurnEndStepIdx ?? -1, maxStep);
@@ -1101,7 +1272,7 @@ export class TurnCoordinator {
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
 		this.clearSteerYieldTimer(ledger.activePump);
-		this.pendingSteerInputs.delete(ledger.piSessionKey);
+		this.forgetQueuedSteers(ledger);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;
 
@@ -1156,6 +1327,11 @@ export class TurnCoordinator {
 
 	async dispose(): Promise<void> {
 		this.pendingSteerInputs.clear();
+		this.queuedSteers.clear();
+		this.earlySteerPendingChecks.clear();
+		this.steerOrderBlocked.clear();
+		for (const timer of this.earlySteerTimers.values()) clearTimeout(timer);
+		this.earlySteerTimers.clear();
 		for (const ledger of Array.from(this.ledgers.values())) {
 			await this.teardownLedger(ledger);
 		}
@@ -1513,10 +1689,16 @@ export class TurnCoordinator {
 			// 否则无缝续接后台同一活跃 ACP Turn 队列。
 			if (existing.activePump) {
 				this.clearSteerYieldTimer(existing.activePump);
-				const { trailingUsers } = this.collectRecentToolResultsAndSteeringUsers(visibleMessages);
-				if (trailingUsers.length > 0) {
+				const { trailingUsers: deliveredUsers } =
+					this.collectRecentToolResultsAndSteeringUsers(visibleMessages);
+				if (deliveredUsers.length > 0) {
 					this.pendingSteerInputs.delete(existing.piSessionKey);
 				}
+				// Steers that went to agy while Pi ran the tool are not sent a second time.
+				const trailingUsers =
+					existing.toolMode === "agy-tools"
+						? this.takeUnsentSteers(existing, deliveredUsers)
+						: deliveredUsers;
 				if (trailingUsers.length > 0 && existing.toolMode === "agy-tools") {
 					const steerBlocks = convertUserMessagesToPromptBlocks(trailingUsers);
 					if (steerBlocks.length > 0) {
@@ -4893,7 +5075,7 @@ export class TurnCoordinator {
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
 		this.clearSteerYieldTimer(ledger.activePump);
-		this.pendingSteerInputs.delete(ledger.piSessionKey);
+		this.forgetQueuedSteers(ledger);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;
 

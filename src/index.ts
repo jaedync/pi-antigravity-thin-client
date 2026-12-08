@@ -455,8 +455,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			typeof ctx.isIdle === "function" &&
 			!ctx.isIdle()
 		) {
-			coordinator.notifySteerInputQueued(ctx.sessionManager.getSessionId(), () =>
-				typeof ctx.hasPendingMessages === "function" ? ctx.hasPendingMessages() : false,
+			coordinator.notifySteerInputQueued(
+				ctx.sessionManager.getSessionId(),
+				() => (typeof ctx.hasPendingMessages === "function" ? ctx.hasPendingMessages() : false),
+				{ text: event.text, images: event.images },
 			);
 		}
 		return { action: "continue" };

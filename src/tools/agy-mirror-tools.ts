@@ -1027,6 +1027,20 @@ export class AgyTurnMirrorBroker {
 	private fallbackUiContext?: ExtensionContext;
 	private uiDialogMutex: Promise<void> = Promise.resolve();
 	private emptyResultNote?: (context: EmptyResultContext) => string | undefined;
+	private executeStartListener?: (agySessionId: string) => void;
+
+	/** Called when Pi starts waiting on a mirror tool, so queued steers can go to agy now. */
+	setExecuteStartListener(listener: ((agySessionId: string) => void) | undefined): void {
+		this.executeStartListener = listener;
+	}
+
+	/** Whether Pi is waiting on at least one mirror tool of this agy session. */
+	hasExecutingCalls(agySessionId: string): boolean {
+		for (const state of this.calls.values()) {
+			if (state.agySessionId === agySessionId && !state.completed && state.resolveCompletion) return true;
+		}
+		return false;
+	}
 
 	private enqueueUiDialog<T>(run: () => Promise<T>): Promise<T> {
 		const task = this.uiDialogMutex.then(run, run);
@@ -1315,7 +1329,7 @@ export class AgyTurnMirrorBroker {
 			onUpdate?.(this.buildToolResult(state));
 		}
 
-		const result = await new Promise<AgentToolResult<AgyMirrorToolDetails>>((resolve, reject) => {
+		const pendingResult = new Promise<AgentToolResult<AgyMirrorToolDetails>>((resolve, reject) => {
 			if (signal?.aborted) {
 				onUserAbortSession?.(state.agySessionId);
 				reject(new Error("Tool execution aborted"));
@@ -1344,8 +1358,11 @@ export class AgyTurnMirrorBroker {
 				}
 			};
 		});
+		if (state.resolveCompletion) {
+			this.executeStartListener?.(state.agySessionId);
+		}
 
-		return result;
+		return await pendingResult;
 	}
 
 	/**

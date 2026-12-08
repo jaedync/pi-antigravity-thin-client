@@ -12,6 +12,7 @@ import {
 	type Message,
 	type Model,
 	type ToolCall,
+	type ToolResultMessage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -258,7 +259,8 @@ rl.on("line", async (line) => {
         lastBlockText === "STEER_NOW_CHAIN" ||
         lastBlockText === "STEER_NOW_2" ||
         lastBlockText === "STEER_BG" ||
-        lastBlockText === "STEER_HANG");
+        lastBlockText === "STEER_HANG" ||
+        lastBlockText === "EARLY_STEER_NOW");
 
     // 模拟真实 agy acp 协议约束：同一会话若上一轮 session/prompt 尚未结算就收到重叠 session/prompt，
     // 在 pi-tools 模式下立即令旧请求提前返回 end_turn 并挂死新请求，确保测试能严格拦截任何并发抢占回归；
@@ -345,6 +347,72 @@ rl.on("line", async (line) => {
       });
       if (sess && sess.inFlightPromptId === msg.id) sess.inFlightPromptId = undefined;
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (lastBlockText === "LONG_FG_TOOL" && sess) {
+      // A foreground command that runs far longer than the test: only a native steer
+      // makes agy answer before it ends (agy 1.5.25 keeps the command running).
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "long_fg_1",
+            name: "run_command",
+            title: "sleep 600",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { CommandLine: "sleep 600" }
+          }
+        }
+      });
+      return;
+    }
+
+    if (lastBlockText === "EARLY_STEER_NOW" && sess) {
+      const supersededId = sess.inFlightPromptId;
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      if (supersededId !== undefined && supersededId !== msg.id) {
+        send({ jsonrpc: "2.0", id: supersededId, result: { stopReason: "end_turn", usage: { inputTokens: 110, outputTokens: 18 } } });
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reading the steer." } } }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Early steer handled." } } }
+      });
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "long_fg_1",
+              status: "completed",
+              kind: "execute",
+              title: "sleep 600",
+              content: [{ type: "content", content: { type: "text", text: "done late" } }]
+            }
+          }
+        });
+        if (sess.inFlightPromptId === msg.id) {
+          sess.inFlightPromptId = undefined;
+          sess.cancelablePromptId = undefined;
+        }
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 30 } } });
+      }, 40);
       return;
     }
 
@@ -2176,6 +2244,167 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	async function startEarlySteerHarness(label: string, steeringMode: "all" | "one-at-a-time") {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `pi-agy-e2e-${label}-`));
+		const binPath = writeMockAgyExecutable(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "agy-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), broker, cfg);
+		coord.setSteeringModeReader(() => steeringMode);
+		const ctx = interactiveToolContext(tmpRoot);
+		coord.setActiveContext(ctx);
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+		const tools = mirrorTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+		const sessionId = `pi-sess-${label}`;
+		const readPrompts = (): unknown[] =>
+			fs
+				.readFileSync(path.join(tmpRoot, "mock-calls.log"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line): unknown => JSON.parse(line))
+				.filter((c) => c && typeof c === "object" && "method" in c && c.method === "session/prompt")
+				.map((c) => (c && typeof c === "object" && "text" in c ? c.text : undefined));
+		const first: UserMessage = { role: "user", content: "LONG_FG_TOOL", timestamp: 1 };
+		const msg1 = await coord.streamSimple(TEST_MODEL, normalizeContext({ messages: [first], tools }), { sessionId }).result();
+		assert.equal(msg1.stopReason, "toolUse");
+		const call1 = msg1.content.find((c): c is ToolCall => c.type === "toolCall");
+		assert.ok(call1);
+		const bashTool = mirrorTools.find((t) => t.name === "agy_bash");
+		assert.ok(bashTool);
+		const runTool = () => bashTool.execute(call1.id, call1.arguments, undefined, undefined, ctx);
+		/** Pi's next step: the tool result and the user messages Pi delivers at this boundary. */
+		const nextStep = (toolContent: ToolResultMessage["content"], delivered: UserMessage[]) =>
+			coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						messages: [
+							first,
+							msg1,
+							{ role: "toolResult", toolCallId: call1.id, toolName: "agy_bash", content: toolContent, isError: false, timestamp: 2 },
+							...delivered,
+						],
+						tools,
+					}),
+					{ sessionId },
+				)
+				.result();
+		const cleanup = async () => {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		};
+		return { coord, sessionId, readPrompts, runTool, nextStep, cleanup };
+	}
+
+	const within = <T,>(promise: Promise<T>, ms: number, what: string): Promise<T> =>
+		Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(what)), ms))]);
+	const steerMessage = (text: string, timestamp = 3): UserMessage => ({ role: "user", content: text, timestamp });
+
+	it("thin client: a steer typed during a running agy tool goes to agy at once and is not sent again at the step boundary", async () => {
+		const h = await startEarlySteerHarness("early-steer", "all");
+		try {
+			const execution = h.runTool();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "EARLY_STEER_NOW" });
+			// agy answers the steer while its command still runs; the mirror tool must let Pi go on.
+			const toolRes = await within(execution, 3_000, "mirror tool still blocks Pi");
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW"]);
+			const msg2 = await h.nextStep(toolRes.content, [steerMessage("EARLY_STEER_NOW")]);
+			assert.equal(msg2.stopReason, "stop");
+			const text2 = msg2.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+			assert.match(text2, /Early steer handled\./);
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW"], "Pi's copy must not go out twice");
+		} finally {
+			await h.cleanup();
+		}
+	});
+
+	it("thin client: a steer queued before agy's next tool starts goes out when Pi starts that tool", async () => {
+		const h = await startEarlySteerHarness("early-flush", "all");
+		try {
+			// Typed before Pi starts the mirror tool: nothing runs yet that the steer could overtake.
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "EARLY_STEER_NOW" });
+			await within(h.runTool(), 3_000, "steer not sent when the tool started");
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW"]);
+		} finally {
+			await h.cleanup();
+		}
+	});
+
+	it("thin client: two steers during one tool: one goes early, the other at the boundary, none twice", async () => {
+		const h = await startEarlySteerHarness("early-two", "all");
+		try {
+			const execution = h.runTool();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "EARLY_STEER_NOW" });
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "STEER_NOW" });
+			const toolRes = await within(execution, 3_000, "mirror tool still blocks Pi");
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW"], "only one early steer at a time");
+			// steeringMode "all": Pi delivers both at this boundary.
+			const msg2 = await h.nextStep(toolRes.content, [steerMessage("EARLY_STEER_NOW"), steerMessage("STEER_NOW", 4)]);
+			assert.notEqual(msg2.stopReason, "error");
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW", "STEER_NOW"]);
+		} finally {
+			await h.cleanup();
+		}
+	});
+
+	it("thin client: a steer typed after one that cannot go early waits, so agy gets both in typed order (review round 2, finding 2)", async () => {
+		const h = await startEarlySteerHarness("early-order", "all");
+		try {
+			const execution = h.runTool();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			// A prompt template: Pi expands it later, so it never goes early.
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "/review the diff" });
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "EARLY_STEER_NOW" });
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL"], "the later steer must not overtake the template");
+			// Pi delivers both at the boundary; they go out together, template first.
+			const msg2 = await h.nextStep([{ type: "text", text: "(still running)" }], [
+				steerMessage("Expanded review template text"),
+				steerMessage("EARLY_STEER_NOW", 4),
+			]);
+			assert.notEqual(msg2.stopReason, "error");
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW"], "one combined prompt; the mock logs its last block");
+			void execution.catch(() => undefined);
+		} finally {
+			await h.cleanup();
+		}
+	});
+
+	it("thin client: with Pi's one-at-a-time steering mode, a steer waits for Pi's boundary", async () => {
+		const h = await startEarlySteerHarness("early-one-at-a-time", "one-at-a-time");
+		try {
+			const execution = h.runTool();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "EARLY_STEER_NOW" });
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL"]);
+			void execution.catch(() => undefined);
+		} finally {
+			await h.cleanup();
+		}
+	});
+
+	it("thin client: a steer that Pi no longer holds (an input handler dropped it) never goes out early", async () => {
+		const h = await startEarlySteerHarness("early-dropped", "all");
+		try {
+			const execution = h.runTool();
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			h.coord.notifySteerInputQueued(h.sessionId, () => false, { text: "EARLY_STEER_NOW" });
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL"]);
+			void execution.catch(() => undefined);
+		} finally {
+			await h.cleanup();
 		}
 	});
 

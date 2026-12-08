@@ -106,7 +106,7 @@ The `invoke_subagent` tool card names the subagent's role, model with reasoning 
 
 ### Messages typed while Antigravity works
 
-Enter queues a steering message in Pi and sends it directly to the running Antigravity turn via ACP (`session/prompt` without `session/cancel`), so Antigravity picks it up right away without stopping running background tasks or subagents. Option+Enter / Alt+Enter queues a follow-up message for after the turn finishes, and Esc still cancels.
+Enter queues a steering message in Pi and sends it directly to the running Antigravity turn via ACP (`session/prompt` without `session/cancel`), so Antigravity picks it up right away without stopping running background tasks or subagents. When you type it while Antigravity runs a command or another tool, it goes to Antigravity at once, not when the tool ends: Antigravity reads it at its next step while the command keeps running, and Pi does not send it a second time. Messages that start with `/` or `!` wait for the tool, because Pi expands or runs them first. Option+Enter / Alt+Enter queues a follow-up message for after the turn finishes, and Esc still cancels.
 
 ![A message typed during a running command waits in Pi's queue](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/steering-queued.png)
 
