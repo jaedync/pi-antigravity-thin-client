@@ -9,6 +9,7 @@ import {
 	makeQueuedSteer,
 	partitionDeliveredSteers,
 	readPiSteeringMode,
+	readPiSteeringModeFor,
 	steerMatches,
 	withoutDelivered,
 } from "../src/session/early-steer.ts";
@@ -82,6 +83,24 @@ describe("Pi steering mode", () => {
 			assert.equal(readPiSteeringMode(agentDir, cwd, true), "all", "a broken project file falls back to the global one");
 			fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ queueMode: "all" }));
 			assert.equal(readPiSteeringMode(agentDir, undefined, true), "all", "the old queueMode name still counts");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("treats a context with no trust check as trusted, as Pi's runner does (review round 3, finding 2)", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "early-steer-context-"));
+		try {
+			const agentDir = path.join(root, "agent");
+			const cwd = path.join(root, "project");
+			fs.mkdirSync(agentDir, { recursive: true });
+			fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+			fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ steeringMode: "all" }));
+			fs.writeFileSync(path.join(cwd, ".pi", "settings.json"), JSON.stringify({ steeringMode: "one-at-a-time" }));
+			assert.equal(readPiSteeringModeFor(agentDir, { cwd }), "one-at-a-time", "an older Pi reads the project file with no trust check");
+			assert.equal(readPiSteeringModeFor(agentDir, { cwd, isProjectTrusted: () => false }), "all");
+			assert.equal(readPiSteeringModeFor(agentDir, { cwd, isProjectTrusted: () => true }), "one-at-a-time");
+			assert.equal(readPiSteeringModeFor(agentDir, undefined), "all");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

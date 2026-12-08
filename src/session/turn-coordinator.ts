@@ -116,7 +116,7 @@ import {
 	isEarlySteerCandidate,
 	makeQueuedSteer,
 	partitionDeliveredSteers,
-	readPiSteeringMode,
+	readPiSteeringModeFor,
 	withoutDelivered,
 	type PiSteeringMode,
 	type QueuedSteer,
@@ -509,13 +509,7 @@ export class TurnCoordinator {
 	 * for the next step boundary, where Pi delivers it.
 	 */
 	private readonly steerOrderBlocked = new Set<string>();
-	private steeringModeReader: () => PiSteeringMode = () =>
-		readPiSteeringMode(
-			resolvePiAgentDir(),
-			this.activeContext?.cwd,
-			// Pi's own default when a runtime gives no trust check.
-			this.activeContext?.isProjectTrusted?.() ?? true,
-		);
+	private steeringModeReader: () => PiSteeringMode = () => readPiSteeringModeFor(resolvePiAgentDir(), this.activeContext);
 	private activeDialogDepth = 0;
 	/** Fork (idle-release.ts): `streamSimple` calls that have not finished yet. */
 	private activeStreamSteps = 0;

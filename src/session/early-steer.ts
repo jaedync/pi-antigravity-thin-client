@@ -120,3 +120,17 @@ export function readPiSteeringMode(agentDir: string, cwd: string | undefined, pr
 	const project = cwd && projectTrusted ? readSteeringModeFrom(path.join(cwd, ".pi", "settings.json")) : undefined;
 	return project ?? readSteeringModeFrom(path.join(agentDir, "settings.json")) ?? "one-at-a-time";
 }
+
+/** The parts of Pi's extension context that decide which settings files Pi reads. */
+export interface SteeringModeContext {
+	readonly cwd?: string;
+	isProjectTrusted?(): boolean;
+}
+
+/**
+ * `readPiSteeringMode` for Pi's current context. A runtime with no trust check loads the
+ * project file, as Pi's own runner does by default (`isProjectTrustedFn = () => true`).
+ */
+export function readPiSteeringModeFor(agentDir: string, context: SteeringModeContext | undefined): PiSteeringMode {
+	return readPiSteeringMode(agentDir, context?.cwd, context?.isProjectTrusted?.() ?? true);
+}

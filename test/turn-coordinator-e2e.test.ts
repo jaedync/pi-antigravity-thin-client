@@ -260,7 +260,8 @@ rl.on("line", async (line) => {
         lastBlockText === "STEER_NOW_2" ||
         lastBlockText === "STEER_BG" ||
         lastBlockText === "STEER_HANG" ||
-        lastBlockText === "EARLY_STEER_NOW");
+        lastBlockText === "EARLY_STEER_NOW" ||
+        lastBlockText === "SECOND_LONG_FG_TOOL");
 
     // 模拟真实 agy acp 协议约束：同一会话若上一轮 session/prompt 尚未结算就收到重叠 session/prompt，
     // 在 pi-tools 模式下立即令旧请求提前返回 end_turn 并挂死新请求，确保测试能严格拦截任何并发抢占回归；
@@ -368,6 +369,33 @@ rl.on("line", async (line) => {
             kind: "execute",
             status: "in_progress",
             rawInput: { CommandLine: "sleep 600" }
+          }
+        }
+      });
+      return;
+    }
+
+    if (lastBlockText === "SECOND_LONG_FG_TOOL" && sess) {
+      // A steer at a step boundary, after which agy starts a second long command.
+      const supersededId = sess.inFlightPromptId;
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      if (supersededId !== undefined && supersededId !== msg.id) {
+        send({ jsonrpc: "2.0", id: supersededId, result: { stopReason: "end_turn", usage: { inputTokens: 110, outputTokens: 18 } } });
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "long_fg_2",
+            name: "run_command",
+            title: "sleep 700",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { CommandLine: "sleep 700" }
           }
         }
       });
@@ -2279,7 +2307,8 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		assert.ok(call1);
 		const bashTool = mirrorTools.find((t) => t.name === "agy_bash");
 		assert.ok(bashTool);
-		const runTool = () => bashTool.execute(call1.id, call1.arguments, undefined, undefined, ctx);
+		const runToolCall = (call: ToolCall) => bashTool.execute(call.id, call.arguments, undefined, undefined, ctx);
+		const runTool = () => runToolCall(call1);
 		/** Pi's next step: the tool result and the user messages Pi delivers at this boundary. */
 		const nextStep = (toolContent: ToolResultMessage["content"], delivered: UserMessage[]) =>
 			coord
@@ -2301,7 +2330,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		};
-		return { coord, sessionId, readPrompts, runTool, nextStep, cleanup };
+		return { coord, sessionId, readPrompts, runTool, runToolCall, nextStep, cleanup };
 	}
 
 	const within = <T,>(promise: Promise<T>, ms: number, what: string): Promise<T> =>
@@ -2378,6 +2407,51 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		} finally {
 			await h.cleanup();
 		}
+	});
+
+	/**
+	 * A template steer blocks early sends; Pi delivers it at a step boundary, then agy starts a
+	 * second long command and a plain steer comes. Returns the prompts agy got.
+	 * `piHoldsAtBoundary`: a second template came after Pi took its queue for that boundary.
+	 */
+	async function promptsAfterBlockedBoundary(label: string, piHoldsAtBoundary: boolean): Promise<unknown[]> {
+		const h = await startEarlySteerHarness(label, "all");
+		try {
+			void h.runTool().catch(() => undefined);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			let piHolds = true;
+			const pending = () => piHolds;
+			h.coord.notifySteerInputQueued(h.sessionId, pending, { text: "/review the diff" });
+			if (piHoldsAtBoundary) {
+				h.coord.notifySteerInputQueued(h.sessionId, pending, { text: "/second template" });
+			} else {
+				piHolds = false;
+			}
+			// Pi's expansion of the first template; agy then starts its second command.
+			const msg2 = await h.nextStep([{ type: "text", text: "(still running)" }], [steerMessage("SECOND_LONG_FG_TOOL")]);
+			assert.equal(msg2.stopReason, "toolUse");
+			const call2 = msg2.content.find((c): c is ToolCall => c.type === "toolCall");
+			assert.ok(call2);
+			void h.runToolCall(call2).catch(() => undefined);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			h.coord.notifySteerInputQueued(h.sessionId, () => true, { text: "EARLY_STEER_NOW" });
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			return h.readPrompts();
+		} finally {
+			await h.cleanup();
+		}
+	}
+
+	it("thin client: a template typed after Pi took its queue still blocks early sends after that boundary (review round 3, finding 1)", async () => {
+		assert.deepEqual(await promptsAfterBlockedBoundary("early-block-held", true), ["LONG_FG_TOOL", "SECOND_LONG_FG_TOOL"]);
+	});
+
+	it("thin client: after a boundary that carried every held steer, a plain steer goes early again", async () => {
+		assert.deepEqual(await promptsAfterBlockedBoundary("early-block-cleared", false), [
+			"LONG_FG_TOOL",
+			"SECOND_LONG_FG_TOOL",
+			"EARLY_STEER_NOW",
+		]);
 	});
 
 	it("thin client: with Pi's one-at-a-time steering mode, a steer waits for Pi's boundary", async () => {
