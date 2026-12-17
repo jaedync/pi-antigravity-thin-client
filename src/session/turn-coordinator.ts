@@ -1053,7 +1053,7 @@ export class TurnCoordinator {
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
 		this.clearSteerYieldTimer(ledger.activePump);
-		this.turnWaitStatus.clear();
+		this.turnWaitStatus.clear(ledger.piSessionKey);
 		this.forgetQueuedSteers(ledger);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
 		if (maxStep >= 0) {
@@ -1364,7 +1364,7 @@ export class TurnCoordinator {
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
 		this.clearSteerYieldTimer(ledger.activePump);
-		this.turnWaitStatus.clear();
+		this.turnWaitStatus.clear(ledger.piSessionKey);
 		this.forgetQueuedSteers(ledger);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;
@@ -1491,7 +1491,7 @@ export class TurnCoordinator {
 			) {
 				ledger.activePump.lastContentChunkAtMs = now;
 				if (ledger.piSessionKey === this.resolveCurrentPiSessionKey()) {
-					this.turnWaitStatus.clear();
+					this.turnWaitStatus.clear(ledger.piSessionKey);
 				}
 			}
 		}
@@ -3907,8 +3907,12 @@ export class TurnCoordinator {
 				waitStatusTimer = setTimeout(() => {
 					waitStatusTimer = undefined;
 					if (waitController.signal.aborted || pump.finished) return;
+					if (ledger.piSessionKey !== this.resolveCurrentPiSessionKey()) {
+						scheduleWaitStatusCheck(statusRecheckMs);
+						return;
+					}
 					if (this.activeDialogDepth > 0) {
-						this.turnWaitStatus.clear();
+						this.turnWaitStatus.clear(ledger.piSessionKey);
 						scheduleWaitStatusCheck(statusRecheckMs);
 						return;
 					}
@@ -3922,10 +3926,10 @@ export class TurnCoordinator {
 						fallbackWatcherRef,
 					);
 					const label = formatBackgroundWaitLabel(summary);
-					if (label && ledger.piSessionKey === this.resolveCurrentPiSessionKey()) {
+					if (label) {
 						this.turnWaitStatus.set(this.activeContext, label);
 					} else {
-						this.turnWaitStatus.clear();
+						this.turnWaitStatus.clear(ledger.piSessionKey);
 					}
 					scheduleWaitStatusCheck(statusRecheckMs);
 				}, delay);
@@ -4455,7 +4459,7 @@ export class TurnCoordinator {
 		}
 		} finally {
 			this.clearSteerYieldTimer(pump);
-			this.turnWaitStatus.clear();
+			this.turnWaitStatus.clear(ledger.piSessionKey);
 		}
 	}
 
@@ -5238,7 +5242,7 @@ export class TurnCoordinator {
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
 		this.clearSteerYieldTimer(ledger.activePump);
-		this.turnWaitStatus.clear();
+		this.turnWaitStatus.clear(ledger.piSessionKey);
 		this.forgetQueuedSteers(ledger);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;

@@ -506,6 +506,42 @@ describe("Bug 1: BackgroundActivityWidget timer cadence and UI deduplication", (
 			view.clear();
 		}
 	});
+
+	it("keeps immutable live.lastAtMs keepalive updates fresh without triggering extra renders", (t) => {
+		t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
+		const view = new BackgroundActivityView();
+		const { ctx, calls } = createRecordingContext(os.tmpdir());
+		try {
+			const base: ActivityDisplay = {
+				agySessionId: CONV,
+				tasks: [],
+				logTails: new Map(),
+				live: {
+					startedAtMs: 1_000_000,
+					lastAtMs: 1_000_000,
+					text: "Working",
+					toolCalls: 0,
+					thinking: false,
+				},
+			};
+			view.show(ctx, base);
+			t.mock.timers.tick(Math.floor(LIVE_STALE_MS * 0.75));
+			const rendersBefore = calls.renderRequests;
+			const refreshedNow = Date.now();
+			// Immutable refresh changing only lastAtMs: must not trigger an immediate render, yet must stay fresh past initial LIVE_STALE_MS.
+			view.show(ctx, {
+				...base,
+				live: { ...base.live!, lastAtMs: refreshedNow },
+			});
+			assert.equal(calls.renderRequests, rendersBefore, "lastAtMs-only refresh must not trigger immediate requestRender");
+			t.mock.timers.tick(Math.floor(LIVE_STALE_MS * 0.5));
+			assert.ok(calls.mountedWidget, "widget should remain mounted");
+			const lines = calls.mountedWidget.render(100);
+			assert.ok(lines.length > 0, "live widget must stay fresh after immutable lastAtMs refresh");
+		} finally {
+			view.clear();
+		}
+	});
 });
 
 describe("Bug 1: O(1) amortized polling in AgyActivityWatcher and BackgroundActivityController", () => {
@@ -779,6 +815,42 @@ describe("Bug 2: Background wait working-status summary and prompt transition", 
 				emitted.filter((e) => e.channel === WORKING_STATUS_EVENT).length,
 				0,
 			);
+
+			// Concurrent non-active session must never clear active session's background-wait status.
+			const { ctx: ctxA, calls: callsA } = createRecordingContext(tmpRoot, { sessionId: "pi-active-A" });
+			coord.setActiveContext(ctxA);
+			emitted.length = 0;
+			const msgA: UserMessage = {
+				role: "user",
+				content: "TEXT_THEN_BG_WAIT_THEN_RESUME",
+				timestamp: 4,
+			};
+			const msgB: UserMessage = {
+				role: "user",
+				content: "TEXT_THEN_QUIET_NO_BG",
+				timestamp: 5,
+			};
+			const streamA = coord.streamSimple(TEST_MODEL, normalizeContext({ messages: [msgA], tools }), {
+				sessionId: "pi-active-A",
+			});
+			const streamB = coord.streamSimple(TEST_MODEL, normalizeContext({ messages: [msgB], tools }), {
+				sessionId: "pi-other-B",
+			});
+			const [resA, resB] = await Promise.all([streamA.result(), streamB.result()]);
+			assert.equal(resA.stopReason, "stop", resA.errorMessage);
+			assert.equal(resB.stopReason, "stop", resB.errorMessage);
+			// Presenter clear("pi-other-B") must ignore active "pi-active-A" session.
+			const presenter = new TurnWaitStatusPresenter(pi);
+			presenter.set(ctxA, "Waiting for 1 background task (Watch A)");
+			presenter.clear("pi-other-B");
+			assert.equal(presenter.currentLabel, "Waiting for 1 background task (Watch A)");
+			presenter.clear("pi-active-A");
+			assert.equal(presenter.currentLabel, undefined);
+			// During concurrent run, session B must never emit more than one clear per set on session A.
+			const aSetCount = callsA.setWorkingMessageCalls.filter((m) => typeof m === "string").length;
+			const aClearCount = callsA.setWorkingMessageCalls.filter((m) => m === undefined).length;
+			assert.ok(aSetCount >= 1, "session A must set background-wait status");
+			assert.equal(aClearCount, aSetCount, "concurrent session B must not cause extra clears on session A");
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });

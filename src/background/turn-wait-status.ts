@@ -122,8 +122,11 @@ export class TurnWaitStatusPresenter {
 		this.emitEvent(sessionId, normalized);
 	}
 
-	clear(): void {
+	clear(sessionId?: string): void {
 		if (this.activeLabel === undefined) return;
+		if (sessionId !== undefined && this.activeSessionId !== undefined && this.activeSessionId !== sessionId) {
+			return;
+		}
 		const prevCtx = this.activeCtx;
 		const prevSessionId = this.activeSessionId;
 		this.activeLabel = undefined;

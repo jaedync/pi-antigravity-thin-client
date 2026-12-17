@@ -570,6 +570,12 @@ class ActivityWidgetComponent implements Component {
 		this.requestRender();
 	}
 
+	/** Keeps fresh live timestamps in sync without triggering an immediate redraw. */
+	syncSnapshot(snapshot: ActivityDisplay, now = Date.now()): void {
+		this.snapshot = snapshot;
+		this.syncTimer(now);
+	}
+
 	render(width: number): string[] {
 		return renderActivityLines(this.snapshot, Date.now(), this.frame, this.theme).map((line) =>
 			truncateToWidth(line, width),
@@ -625,6 +631,8 @@ export class BackgroundActivityView {
 			if (nextDisplayKey !== this.lastDisplayKey) {
 				this.lastDisplayKey = nextDisplayKey;
 				this.component.update(snapshot);
+			} else {
+				this.component.syncSnapshot(snapshot, now);
 			}
 			return;
 		}
