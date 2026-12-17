@@ -19,7 +19,9 @@ import {
 	type SwarmMemberStatus,
 	type TaskMessage,
 	type TranscriptStep,
+	formatDuration,
 } from "./agy-activity.ts";
+import type { TurnBlockingWorkSummary } from "./turn-wait-status.ts";
 
 /** How long a finished task stays in the snapshot so the widget can show its result. */
 const FINISHED_TASK_LINGER_MS = 8_000;
@@ -44,6 +46,7 @@ class TranscriptReader {
 	private decoder = new StringDecoder("utf8");
 	private readonly logsDir: string;
 	private file: string | undefined;
+	private _version = 0;
 
 	/** `logsDir`: `<conversation>/.system_generated/logs` */
 	constructor(logsDir: string) {
@@ -52,6 +55,10 @@ class TranscriptReader {
 
 	get usingFullTranscript(): boolean {
 		return this.file !== undefined && path.basename(this.file) === "transcript_full.jsonl";
+	}
+
+	get version(): number {
+		return this._version;
 	}
 
 	private selectFile(): { file: string; size: number } | undefined {
@@ -85,20 +92,27 @@ class TranscriptReader {
 		this.steps.clear();
 	}
 
-	read(): void {
+	/** Reads newly appended bytes; returns true only when parsed steps changed. */
+	read(): boolean {
 		const selected = this.selectFile();
-		if (!selected) return;
+		if (!selected) return false;
 		const { file, size } = selected;
+		let changed = false;
 		if (file !== this.file) {
 			// First read, or the full transcript appeared: read it from the start.
 			this.file = file;
 			this.resetState();
+			changed = true;
 		}
 		if (size < this.offset) {
 			// agy rewrote the file: start over.
 			this.resetState();
+			changed = true;
 		}
-		if (size === this.offset) return;
+		if (size === this.offset) {
+			if (changed) this._version++;
+			return changed;
+		}
 		const length = size - this.offset;
 		const buffer = Buffer.alloc(length);
 		const fd = fs.openSync(file, "r");
@@ -108,35 +122,48 @@ class TranscriptReader {
 		} finally {
 			fs.closeSync(fd);
 		}
-		if (bytesRead <= 0) return;
+		if (bytesRead <= 0) {
+			if (changed) this._version++;
+			return changed;
+		}
 		this.offset += bytesRead;
 		const chunk = this.partialLine + this.decoder.write(buffer.subarray(0, bytesRead));
 		const lines = chunk.split("\n");
 		this.partialLine = lines.pop() ?? "";
 		for (const line of lines) {
 			const step = parseTranscriptLine(line);
-			if (step) this.steps.set(step.index, step);
+			if (step) {
+				this.steps.set(step.index, step);
+				changed = true;
+			}
 		}
+		if (changed) this._version++;
+		return changed;
 	}
 }
 
-/** Adds new `messages/*.json` notes of a conversation to `cache` (keyed by file name). */
-function readTaskMessages(dir: string, cache: Map<string, TaskMessage>): void {
+/** Adds new `messages/*.json` notes of a conversation to `cache` (keyed by file name). Returns true when any new message was cached. */
+function readTaskMessages(dir: string, cache: Map<string, TaskMessage>): boolean {
 	let names: string[];
 	try {
 		names = fs.readdirSync(dir);
 	} catch {
-		return;
+		return false;
 	}
+	let added = false;
 	for (const name of names) {
 		if (!name.endsWith(".json") || name === "read.json" || cache.has(name)) continue;
 		try {
 			const message = parseTaskMessage(fs.readFileSync(path.join(dir, name), "utf8"));
-			if (message) cache.set(name, message);
+			if (message) {
+				cache.set(name, message);
+				added = true;
+			}
 		} catch {
 			// A file still being written is read again on the next poll.
 		}
 	}
+	return added;
 }
 
 export interface ActivitySnapshot {
@@ -189,7 +216,34 @@ export class AgyActivityWatcher {
 	private readonly transcript: TranscriptReader;
 	private readonly messages = new Map<string, TaskMessage>();
 	private readonly subagentRecords = new Map<string, SubagentRecord>();
+	private readonly subagentRawByFile = new Map<string, string>();
+	private readonly subagentRecordVersion = new Map<string, number>();
+	private readonly subagentStatusCache = new Map<
+		string,
+		{
+			recordVersion: number;
+			childTranscriptVersion: number;
+			childMessageCount: number;
+			parentVersion: number;
+			usedFullParent: boolean;
+			status: SubagentStatus;
+		}
+	>();
 	private swarmRecords: SwarmMemberRecord[] = [];
+	private lastSwarmRaw: string | undefined;
+	private readonly swarmStatusCache = new Map<
+		string,
+		{
+			recordKey: string;
+			childTranscriptVersion: number;
+			childMessageCount: number;
+			status: SwarmMemberStatus;
+		}
+	>();
+	private readonly logTailCache = new Map<
+		string,
+		{ size: bigint; mtimeNs: bigint; ctimeNs: bigint; tail: string | undefined }
+	>();
 	private readonly childReaders = new Map<string, TranscriptReader>();
 	private readonly childMessages = new Map<string, Map<string, TaskMessage>>();
 	private readonly emittedTurns = new Set<number>();
@@ -197,6 +251,7 @@ export class AgyActivityWatcher {
 	private baselineStep: number | undefined;
 	private timer: NodeJS.Timeout | undefined;
 	private lastSnapshotKey = "";
+	private activityDirty = true;
 	private activity: AgyActivity = { tasks: [], turns: [], lastUserInputStep: -1 };
 
 	constructor(options: ActivityWatcherOptions) {
@@ -219,9 +274,15 @@ export class AgyActivityWatcher {
 
 	/** Reads new data now and returns the current activity (also used for tool cards). */
 	refresh(): AgyActivity {
-		this.transcript.read();
-		this.readMessages();
-		this.activity = deriveAgyActivity([...this.transcript.steps.values()], [...this.messages.values()]);
+		const transcriptChanged = this.transcript.read();
+		const messagesChanged = this.readMessages();
+		if (transcriptChanged || messagesChanged || this.activityDirty) {
+			this.activity = deriveAgyActivity(
+				[...this.transcript.steps.values()],
+				[...this.messages.values()],
+			);
+			this.activityDirty = false;
+		}
 		if (this.baselineStep === undefined) {
 			// Already-finished turns from before this watcher started must not be replayed as new cards.
 			let baseline = this.activity.lastUserInputStep;
@@ -260,7 +321,12 @@ export class AgyActivityWatcher {
 		return this.pickRecentTask(tasks);
 	}
 
-	private readChildData(conversationId: string): { steps: TranscriptStep[]; messages: TaskMessage[] } {
+	private readChildData(conversationId: string): {
+		reader: TranscriptReader;
+		messages: Map<string, TaskMessage>;
+		transcriptVersion: number;
+		messageCount: number;
+	} {
 		const brainDir = path.dirname(path.dirname(this.options.systemDir));
 		let reader = this.childReaders.get(conversationId);
 		if (!reader) {
@@ -279,20 +345,65 @@ export class AgyActivityWatcher {
 			// Read again on the next poll.
 		}
 		return {
-			steps: [...reader.steps.values()],
-			messages: [...messages.values()],
+			reader,
+			messages,
+			transcriptVersion: reader.version,
+			messageCount: messages.size,
 		};
 	}
 
 	/** Subagents agy started in this conversation, newest last. */
-	subagents(): SubagentStatus[] {
-		this.transcript.read();
+	subagents(skipParentTranscriptRead = false): SubagentStatus[] {
+		if (!skipParentTranscriptRead) {
+			if (this.transcript.read()) {
+				this.activityDirty = true;
+			}
+		}
 		this.readSubagentRecords();
-		const parentSteps = [...this.transcript.steps.values()];
+		const parentVersion = this.transcript.version;
+		const usedFullParent = this.transcript.usingFullTranscript;
+		let parentSteps: TranscriptStep[] | undefined;
 		const result: SubagentStatus[] = [];
 		for (const record of this.subagentRecords.values()) {
-			const { steps, messages } = this.readChildData(record.conversationId);
-			result.push(deriveSubagentStatus(record, steps, parentSteps, messages));
+			const recordVersion = this.subagentRecordVersion.get(record.conversationId) ?? 0;
+			const child = this.readChildData(record.conversationId);
+			const cached = this.subagentStatusCache.get(record.conversationId);
+			const parentCompatible =
+				cached !== undefined &&
+				cached.usedFullParent === usedFullParent &&
+				(cached.parentVersion === parentVersion ||
+					(cached.status.state !== "working" &&
+						cached.status.model !== undefined &&
+						!cached.status.modelFromParent &&
+						cached.status.prompt !== undefined));
+			if (
+				cached &&
+				cached.recordVersion === recordVersion &&
+				cached.childTranscriptVersion === child.transcriptVersion &&
+				cached.childMessageCount === child.messageCount &&
+				parentCompatible
+			) {
+				result.push(cached.status);
+				continue;
+			}
+			if (!parentSteps) {
+				parentSteps = [...this.transcript.steps.values()];
+			}
+			const status = deriveSubagentStatus(
+				record,
+				[...child.reader.steps.values()],
+				parentSteps,
+				[...child.messages.values()],
+			);
+			this.subagentStatusCache.set(record.conversationId, {
+				recordVersion,
+				childTranscriptVersion: child.transcriptVersion,
+				childMessageCount: child.messageCount,
+				parentVersion,
+				usedFullParent,
+				status,
+			});
+			result.push(status);
 		}
 		return result.sort((a, b) => (a.startedAtMs ?? 0) - (b.startedAtMs ?? 0));
 	}
@@ -300,8 +411,30 @@ export class AgyActivityWatcher {
 	private deriveSwarmMembers(records: readonly SwarmMemberRecord[]): SwarmMemberStatus[] {
 		const result: SwarmMemberStatus[] = [];
 		for (const record of records) {
-			const { steps, messages } = this.readChildData(record.conversationId);
-			result.push(deriveSwarmMemberStatus(record, steps, messages));
+			const child = this.readChildData(record.conversationId);
+			const recordKey = JSON.stringify(record);
+			const cached = this.swarmStatusCache.get(record.conversationId);
+			if (
+				cached &&
+				cached.recordKey === recordKey &&
+				cached.childTranscriptVersion === child.transcriptVersion &&
+				cached.childMessageCount === child.messageCount
+			) {
+				result.push(cached.status);
+				continue;
+			}
+			const status = deriveSwarmMemberStatus(
+				record,
+				[...child.reader.steps.values()],
+				[...child.messages.values()],
+			);
+			this.swarmStatusCache.set(record.conversationId, {
+				recordKey,
+				childTranscriptVersion: child.transcriptVersion,
+				childMessageCount: child.messageCount,
+				status,
+			});
+			result.push(status);
 		}
 		return result.sort((a, b) => {
 			const rank = (state: SwarmMemberStatus["state"]): number =>
@@ -398,9 +531,51 @@ export class AgyActivityWatcher {
 			return true;
 		}
 		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
-		return this.subagents().some(
+		return this.subagents(true).some(
 			(status) => !swarmConversationIds.has(status.conversationId) && status.state === "working",
 		);
+	}
+
+	/**
+	 * Counts turn-blocking background work (non-daemon tasks/timers, working standalone
+	 * subagents, and working swarm workers) using the cached incremental transcript state.
+	 */
+	turnBlockingWorkSummary(): TurnBlockingWorkSummary {
+		const activity = this.refresh();
+		const blockingTasks = activity.tasks.filter((task) => !task.finished && !task.daemon);
+		const swarmRecords = this.readSwarmMemberRecords();
+		const workingSwarm = this.deriveSwarmMembers(swarmRecords).filter(
+			(member) => member.state === "working",
+		);
+		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
+		const workingSubagents = this.subagents(true).filter(
+			(status) => !swarmConversationIds.has(status.conversationId) && status.state === "working",
+		);
+		const total = blockingTasks.length + workingSubagents.length + workingSwarm.length;
+		let singleLabel: string | undefined;
+		if (total === 1) {
+			if (blockingTasks.length === 1) {
+				const task = blockingTasks[0];
+				singleLabel =
+					task.kind === "timer"
+						? task.timerSeconds !== undefined
+							? `Timer ${formatDuration(task.timerSeconds)}`
+							: "Timer"
+						: (task.summary ?? task.description);
+			} else if (workingSubagents.length === 1) {
+				const sub = workingSubagents[0];
+				singleLabel = sub.role ?? sub.conversationId.slice(0, 8);
+			} else if (workingSwarm.length === 1) {
+				const worker = workingSwarm[0];
+				singleLabel = worker.name.startsWith("@") ? worker.name : `@${worker.name}`;
+			}
+		}
+		return {
+			tasks: blockingTasks.length,
+			subagents: workingSubagents.length,
+			swarmWorkers: workingSwarm.length,
+			...(singleLabel ? { singleLabel } : {}),
+		};
 	}
 
 	/**
@@ -486,7 +661,7 @@ export class AgyActivityWatcher {
 		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
 		let subagents: SubagentStatus[] = [];
 		try {
-			subagents = this.subagents().filter((status) => {
+			subagents = this.subagents(true).filter((status) => {
 				if (swarmConversationIds.has(status.conversationId)) return false;
 				if (status.state === "working") return alive;
 				return now - (status.lastAtMs ?? 0) < FINISHED_TASK_LINGER_MS;
@@ -551,10 +726,12 @@ export class AgyActivityWatcher {
 			stat = fs.statSync(file);
 		} catch {
 			this.swarmRecords = [];
+			this.lastSwarmRaw = undefined;
 			return this.swarmRecords;
 		}
 		if (!stat.isFile() || stat.size > MAX_SWARM_MEMBERS_BYTES) {
 			this.swarmRecords = [];
+			this.lastSwarmRaw = undefined;
 			return this.swarmRecords;
 		}
 		let raw: string;
@@ -563,12 +740,16 @@ export class AgyActivityWatcher {
 		} catch {
 			return this.swarmRecords;
 		}
+		if (raw === this.lastSwarmRaw) {
+			return this.swarmRecords;
+		}
 		try {
 			JSON.parse(raw);
 		} catch {
 			// Tolerate transient partial or corrupt writes without dropping the last good roster.
 			return this.swarmRecords;
 		}
+		this.lastSwarmRaw = raw;
 		this.swarmRecords = parseSwarmMembersFile(raw);
 		return this.swarmRecords;
 	}
@@ -583,25 +764,53 @@ export class AgyActivityWatcher {
 		}
 		for (const name of names) {
 			if (!name.endsWith(".json")) continue;
+			let raw: string;
 			try {
-				const record = parseSubagentRecord(fs.readFileSync(path.join(dir, name), "utf8"));
-				// The state changes (alive → killed), so read the record every time.
-				if (record) this.subagentRecords.set(record.conversationId, record);
+				raw = fs.readFileSync(path.join(dir, name), "utf8");
 			} catch {
 				// A file still being written is read again on the next poll.
+				continue;
+			}
+			if (raw === this.subagentRawByFile.get(name)) continue;
+			const record = parseSubagentRecord(raw);
+			if (record) {
+				this.subagentRawByFile.set(name, raw);
+				this.subagentRecords.set(record.conversationId, record);
+				this.subagentRecordVersion.set(
+					record.conversationId,
+					(this.subagentRecordVersion.get(record.conversationId) ?? 0) + 1,
+				);
 			}
 		}
 	}
 
-	private readMessages(): void {
-		readTaskMessages(path.join(this.options.systemDir, "messages"), this.messages);
+	private readMessages(): boolean {
+		return readTaskMessages(path.join(this.options.systemDir, "messages"), this.messages);
 	}
 
 	private readLogTail(taskId: string): string | undefined {
 		const file = path.join(this.options.systemDir, "tasks", `${taskId}.log`);
 		try {
-			const size = fs.statSync(file).size;
-			if (size === 0) return undefined;
+			const stat = fs.statSync(file, { bigint: true });
+			const cached = this.logTailCache.get(taskId);
+			if (
+				cached &&
+				cached.size === stat.size &&
+				cached.mtimeNs === stat.mtimeNs &&
+				cached.ctimeNs === stat.ctimeNs
+			) {
+				return cached.tail;
+			}
+			const size = Number(stat.size);
+			if (size === 0) {
+				this.logTailCache.set(taskId, {
+					size: stat.size,
+					mtimeNs: stat.mtimeNs,
+					ctimeNs: stat.ctimeNs,
+					tail: undefined,
+				});
+				return undefined;
+			}
 			const length = Math.min(size, LOG_TAIL_BYTES);
 			const buffer = Buffer.alloc(length);
 			const fd = fs.openSync(file, "r");
@@ -611,9 +820,16 @@ export class AgyActivityWatcher {
 			} finally {
 				fs.closeSync(fd);
 			}
-			if (bytesRead <= 0) return undefined;
-			return lastLogLine(buffer.subarray(0, bytesRead).toString("utf8"));
+			const tail = bytesRead > 0 ? lastLogLine(buffer.subarray(0, bytesRead).toString("utf8")) : undefined;
+			this.logTailCache.set(taskId, {
+				size: stat.size,
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+				tail,
+			});
+			return tail;
 		} catch {
+			this.logTailCache.delete(taskId);
 			return undefined;
 		}
 	}

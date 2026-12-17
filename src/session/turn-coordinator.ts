@@ -65,6 +65,12 @@ import {
 } from "../config.ts";
 import { AgyActivityWatcher } from "../background/activity-watcher.ts";
 import {
+	DEFAULT_BACKGROUND_WAIT_STATUS_DELAY_MS,
+	formatBackgroundWaitLabel,
+	type TurnBlockingWorkSummary,
+	TurnWaitStatusPresenter,
+} from "../background/turn-wait-status.ts";
+import {
 	LocalHttpMcpBridge,
 	type ParkedToolCall,
 	toExposedMcpToolName,
@@ -363,6 +369,8 @@ interface ActiveTurnPump {
 	pendingSteerYield: boolean;
 	steerYieldTimer?: ReturnType<typeof setTimeout>;
 	hasPendingSteerMessages?: () => boolean;
+	/** Incremental fallback watcher reused across watchdog and status checks when no controller watches this session. */
+	readonly fallbackWatcherRef: { current?: AgyActivityWatcher };
 }
 
 interface PendingGenSlicePool {
@@ -494,8 +502,14 @@ export class TurnCoordinator {
 	readonly updateTrace = new AcpUpdateTrace();
 	private outOfTurnListener?: (agySessionId: string, update: AcpSessionUpdatePayload) => void;
 	private turnBlockingWorkChecker?: (agySessionId: string) => boolean | undefined;
+	private turnBlockingWorkSummaryProvider?: (
+		agySessionId: string,
+	) => TurnBlockingWorkSummary | undefined;
+	private pendingWorkChecker?: (agySessionId: string) => boolean | undefined;
 	private turnEndedListener?: (agySessionId: string) => void;
+	private readonly turnWaitStatus: TurnWaitStatusPresenter;
 	private promptInactivityTimeoutMs = DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS;
+	private backgroundWaitStatusDelayMs = DEFAULT_BACKGROUND_WAIT_STATUS_DELAY_MS;
 	private steerYieldQuietMs = DEFAULT_STEER_YIELD_QUIET_MS;
 	private readonly pendingSteerInputs = new Map<string, () => boolean>();
 	/** Typed steers per Pi session that Pi has not delivered yet and agy has not received. */
@@ -521,6 +535,7 @@ export class TurnCoordinator {
 		initialConfig: BridgeConfig,
 	) {
 		this.pi = pi;
+		this.turnWaitStatus = new TurnWaitStatusPresenter(pi);
 		this.processManager = processManager;
 		this.mirrorBroker = mirrorBroker;
 		this.mirrorBroker.setExecuteStartListener((agySessionId) => {
@@ -552,6 +567,9 @@ export class TurnCoordinator {
 	}
 
 	setActiveContext(ctx: ExtensionContext | undefined): void {
+		if (ctx !== this.activeContext) {
+			this.turnWaitStatus.clear();
+		}
 		this.activeContext = ctx;
 		this.mirrorBroker.setFallbackUiContext(ctx);
 		updateAntigravityStatusBar(ctx, this.currentConfig, this.getTelemetrySnapshot());
@@ -624,6 +642,26 @@ export class TurnCoordinator {
 		this.turnBlockingWorkChecker = checker;
 	}
 
+	/**
+	 * Optional incremental summary provider (from BackgroundActivityController) so the working
+	 * status can describe turn-blocking background tasks, subagents, or swarm workers.
+	 */
+	setTurnBlockingWorkSummaryProvider(
+		provider: ((agySessionId: string) => TurnBlockingWorkSummary | undefined) | undefined,
+	): void {
+		this.turnBlockingWorkSummaryProvider = provider;
+	}
+
+	/**
+	 * Optional incremental pending-work checker (from BackgroundActivityController) so idle
+	 * release reuses the open transcript reader instead of re-reading from byte 0 every sweep.
+	 */
+	setPendingWorkChecker(
+		checker: ((agySessionId: string) => boolean | undefined) | undefined,
+	): void {
+		this.pendingWorkChecker = checker;
+	}
+
 	/** Notified when a Pi-owned ACP turn ends so background cards do not duplicate in-turn work. */
 	setTurnEndedListener(listener: ((agySessionId: string) => void) | undefined): void {
 		this.turnEndedListener = listener;
@@ -636,6 +674,15 @@ export class TurnCoordinator {
 			return;
 		}
 		this.promptInactivityTimeoutMs = Math.floor(ms);
+	}
+
+	/** Overrides the quiet window before updating working status for background work (<= 0 disables it). */
+	setBackgroundWaitStatusDelayMs(ms: number): void {
+		if (!Number.isFinite(ms) || ms <= 0) {
+			this.backgroundWaitStatusDelayMs = 0;
+			return;
+		}
+		this.backgroundWaitStatusDelayMs = Math.floor(ms);
 	}
 
 	/** Overrides the quiet window before yielding a background-waiting step for Pi steering. */
@@ -695,6 +742,65 @@ export class TurnCoordinator {
 		}
 	}
 
+	private getOrCreateFallbackWatcher(
+		ledger: ManagedSessionLedger,
+		fallbackWatcherRef: { current?: AgyActivityWatcher },
+	): AgyActivityWatcher {
+		if (!fallbackWatcherRef.current) {
+			fallbackWatcherRef.current = new AgyActivityWatcher({
+				agySessionId: ledger.agySessionId,
+				systemDir: path.join(
+					resolveAgyAppDataDir(this.currentConfig),
+					"brain",
+					ledger.agySessionId,
+					".system_generated",
+				),
+				isAlive: () => ledger.conn.isAlive,
+				onSnapshot: () => {},
+				onTurnFinished: () => {},
+			});
+		}
+		return fallbackWatcherRef.current;
+	}
+
+	private getTurnBlockingBackgroundWorkSummary(
+		ledger: ManagedSessionLedger,
+		fallbackWatcherRef?: { current?: AgyActivityWatcher },
+	): TurnBlockingWorkSummary | undefined {
+		if (!ledger.conn.isAlive || ledger.toolMode === "pi-tools") {
+			return undefined;
+		}
+		const fromSummary = this.turnBlockingWorkSummaryProvider?.(ledger.agySessionId);
+		if (fromSummary !== undefined) {
+			return fromSummary;
+		}
+		const fromChecker = this.turnBlockingWorkChecker?.(ledger.agySessionId);
+		if (fromChecker !== undefined) {
+			return fromChecker
+				? { tasks: 0, subagents: 0, swarmWorkers: 0, unknownCount: true }
+				: { tasks: 0, subagents: 0, swarmWorkers: 0 };
+		}
+		try {
+			if (fallbackWatcherRef) {
+				return this.getOrCreateFallbackWatcher(ledger, fallbackWatcherRef).turnBlockingWorkSummary();
+			}
+			return new AgyActivityWatcher({
+				agySessionId: ledger.agySessionId,
+				systemDir: path.join(
+					resolveAgyAppDataDir(this.currentConfig),
+					"brain",
+					ledger.agySessionId,
+					".system_generated",
+				),
+				isAlive: () => ledger.conn.isAlive,
+				onSnapshot: () => {},
+				onTurnFinished: () => {},
+			}).turnBlockingWorkSummary();
+		} catch {
+			return undefined;
+		}
+	}
+
 	private hasTurnBlockingBackgroundWork(
 		ledger: ManagedSessionLedger,
 		fallbackWatcherRef?: { current?: AgyActivityWatcher },
@@ -708,21 +814,7 @@ export class TurnCoordinator {
 		}
 		try {
 			if (fallbackWatcherRef) {
-				if (!fallbackWatcherRef.current) {
-					fallbackWatcherRef.current = new AgyActivityWatcher({
-						agySessionId: ledger.agySessionId,
-						systemDir: path.join(
-							resolveAgyAppDataDir(this.currentConfig),
-							"brain",
-							ledger.agySessionId,
-							".system_generated",
-						),
-						isAlive: () => ledger.conn.isAlive,
-						onSnapshot: () => {},
-						onTurnFinished: () => {},
-					});
-				}
-				return fallbackWatcherRef.current.hasPendingWork({
+				return this.getOrCreateFallbackWatcher(ledger, fallbackWatcherRef).hasPendingWork({
 					includeDaemons: false,
 					includeParkedSwarm: false,
 					includeRunningTurns: false,
@@ -773,7 +865,7 @@ export class TurnCoordinator {
 				this.scheduleSteerYieldCheck(ledger, pump, Math.max(STEER_YIELD_MIN_DELAY_MS, this.steerYieldQuietMs));
 				return;
 			}
-			if (!this.hasTurnBlockingBackgroundWork(ledger)) {
+			if (!this.hasTurnBlockingBackgroundWork(ledger, pump.fallbackWatcherRef)) {
 				this.scheduleSteerYieldCheck(ledger, pump, Math.max(250, this.steerYieldQuietMs));
 				return;
 			}
@@ -961,6 +1053,7 @@ export class TurnCoordinator {
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
 		this.clearSteerYieldTimer(ledger.activePump);
+		this.turnWaitStatus.clear();
 		this.forgetQueuedSteers(ledger);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
 		if (maxStep >= 0) {
@@ -1120,7 +1213,12 @@ export class TurnCoordinator {
 	}): Promise<number> {
 		const nowMs = options.nowMs ?? Date.now();
 		const hasPendingWork =
-			options.hasPendingWork ?? ((id: string) => agyHasPendingWork(this.currentConfig, id));
+			options.hasPendingWork ??
+			((id: string) => {
+				const fromController = this.pendingWorkChecker?.(id);
+				if (fromController !== undefined) return fromController;
+				return agyHasPendingWork(this.currentConfig, id);
+			});
 		const busy = () =>
 			this.activeStreamSteps > 0 || this.activeDialogDepth > 0 || this.auxUpdateListeners.size > 0;
 		if (busy()) return 0;
@@ -1266,6 +1364,7 @@ export class TurnCoordinator {
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
 		this.clearSteerYieldTimer(ledger.activePump);
+		this.turnWaitStatus.clear();
 		this.forgetQueuedSteers(ledger);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;
@@ -1320,6 +1419,7 @@ export class TurnCoordinator {
 	}
 
 	async dispose(): Promise<void> {
+		this.turnWaitStatus.clear();
 		this.pendingSteerInputs.clear();
 		this.queuedSteers.clear();
 		this.earlySteerPendingChecks.clear();
@@ -1390,6 +1490,9 @@ export class TurnCoordinator {
 				update.sessionUpdate === "tool_call"
 			) {
 				ledger.activePump.lastContentChunkAtMs = now;
+				if (ledger.piSessionKey === this.resolveCurrentPiSessionKey()) {
+					this.turnWaitStatus.clear();
+				}
 			}
 		}
 
@@ -3673,6 +3776,7 @@ export class TurnCoordinator {
 			promptSeq: 0,
 			lastContentChunkAtMs: 0,
 			pendingSteerYield: false,
+			fallbackWatcherRef: {},
 		};
 		if (!(await this.startObservedSessionPrompt(ledger, pump, outboundPayload, writer, model, options))) return;
 
@@ -3692,6 +3796,7 @@ export class TurnCoordinator {
 		const pump = ledger?.activePump;
 		const canPrompt = this.activeContext?.hasUI ?? false;
 		this.activeDialogDepth++;
+		this.turnWaitStatus.clear();
 		try {
 			const result = await this.mirrorBroker.handlePermissionRequest(params);
 			const selection = result.outcome;
@@ -3724,6 +3829,7 @@ export class TurnCoordinator {
 		params: AcpElicitationCreateParams,
 	): Promise<AcpElicitationCreateResult> {
 		this.activeDialogDepth++;
+		this.turnWaitStatus.clear();
 		try {
 			return await this.mirrorBroker.handleElicitationRequest(params);
 		} finally {
@@ -3748,12 +3854,19 @@ export class TurnCoordinator {
 		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
 		signal?: AbortSignal,
+		hasStreamedOrStepped = false,
 	): Promise<PumpQueueItem> {
-		if (pump.queue.peek() !== undefined || this.promptInactivityTimeoutMs <= 0) {
+		if (pump.queue.peek() !== undefined) {
 			return pump.queue.shift(signal);
 		}
 		if (signal?.aborted) {
 			return Promise.reject(signal.reason ?? new Error("Aborted"));
+		}
+		const watchdogEnabled = this.promptInactivityTimeoutMs > 0;
+		const waitStatusEnabled =
+			this.backgroundWaitStatusDelayMs > 0 && ledger.toolMode !== "pi-tools";
+		if (!watchdogEnabled && !waitStatusEnabled) {
+			return pump.queue.shift(signal);
 		}
 
 		const waitController = new AbortController();
@@ -3766,17 +3879,63 @@ export class TurnCoordinator {
 		}
 
 		const timeoutMs = this.promptInactivityTimeoutMs;
-		const backgroundRecheckMs = Math.max(10, Math.min(30_000, Math.floor(timeoutMs / 2)));
+		const backgroundRecheckMs = watchdogEnabled
+			? Math.max(10, Math.min(30_000, Math.floor(timeoutMs / 2)))
+			: 0;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		let waitStatusTimer: ReturnType<typeof setTimeout> | undefined;
 		let timedOut = false;
 		let pausedForBackground = false;
-		const fallbackWatcherRef: { current?: AgyActivityWatcher } = {};
+		const fallbackWatcherRef = pump.fallbackWatcherRef;
 
 		const hasTurnBlockingBackgroundWork = (): boolean =>
 			this.hasTurnBlockingBackgroundWork(ledger, fallbackWatcherRef);
 
+		if (waitStatusEnabled) {
+			const waitEnteredAtMs = Date.now();
+			const baseWaitDelayMs = hasStreamedOrStepped
+				? this.backgroundWaitStatusDelayMs
+				: this.backgroundWaitStatusDelayMs * 4;
+			const statusRecheckMs = Math.max(25, Math.min(2_000, this.backgroundWaitStatusDelayMs));
+			const quietAnchorMs = (): number =>
+				pump.lastContentChunkAtMs > 0 ? pump.lastContentChunkAtMs : waitEnteredAtMs;
+			const scheduleWaitStatusCheck = (overrideDelayMs?: number) => {
+				if (waitController.signal.aborted || pump.finished) return;
+				const delay =
+					overrideDelayMs ??
+					Math.max(1, baseWaitDelayMs - (Date.now() - quietAnchorMs()));
+				waitStatusTimer = setTimeout(() => {
+					waitStatusTimer = undefined;
+					if (waitController.signal.aborted || pump.finished) return;
+					if (this.activeDialogDepth > 0) {
+						this.turnWaitStatus.clear();
+						scheduleWaitStatusCheck(statusRecheckMs);
+						return;
+					}
+					const quietMs = Date.now() - quietAnchorMs();
+					if (quietMs < baseWaitDelayMs) {
+						scheduleWaitStatusCheck(Math.max(1, baseWaitDelayMs - quietMs));
+						return;
+					}
+					const summary = this.getTurnBlockingBackgroundWorkSummary(
+						ledger,
+						fallbackWatcherRef,
+					);
+					const label = formatBackgroundWaitLabel(summary);
+					if (label && ledger.piSessionKey === this.resolveCurrentPiSessionKey()) {
+						this.turnWaitStatus.set(this.activeContext, label);
+					} else {
+						this.turnWaitStatus.clear();
+					}
+					scheduleWaitStatusCheck(statusRecheckMs);
+				}, delay);
+				waitStatusTimer.unref?.();
+			};
+			scheduleWaitStatusCheck();
+		}
+
 		const scheduleCheck = (overrideDelayMs?: number) => {
-			if (waitController.signal.aborted) return;
+			if (!watchdogEnabled || waitController.signal.aborted) return;
 			const delay =
 				overrideDelayMs ??
 				(this.activeDialogDepth > 0
@@ -3825,6 +3984,7 @@ export class TurnCoordinator {
 				timedOut = true;
 				waitController.abort(new PromptInactivityTimeoutError());
 			}, delay);
+			timer.unref?.();
 		};
 		scheduleCheck();
 
@@ -3838,6 +3998,9 @@ export class TurnCoordinator {
 		} finally {
 			if (timer !== undefined) {
 				clearTimeout(timer);
+			}
+			if (waitStatusTimer !== undefined) {
+				clearTimeout(waitStatusTimer);
 			}
 			if (onUserAbort && signal) {
 				signal.removeEventListener("abort", onUserAbort);
@@ -3914,7 +4077,12 @@ export class TurnCoordinator {
 
 			let item: PumpQueueItem;
 			try {
-				item = await this.shiftPumpItemWithWatchdog(ledger, pump, signal);
+				item = await this.shiftPumpItemWithWatchdog(
+					ledger,
+					pump,
+					signal,
+					writer.hasEmittedAnyDelta || pump.intermediateStepCount > 0,
+				);
 			} catch (error) {
 				if (error instanceof PromptInactivityTimeoutError && !signal?.aborted) {
 					const turnOutcome = inspectAntigravityTurnOutcome({
@@ -4287,6 +4455,7 @@ export class TurnCoordinator {
 		}
 		} finally {
 			this.clearSteerYieldTimer(pump);
+			this.turnWaitStatus.clear();
 		}
 	}
 
@@ -5069,6 +5238,7 @@ export class TurnCoordinator {
 		ledger.detachedCallIds.clear();
 		ledger.announcedMirrorCallIds.clear();
 		this.clearSteerYieldTimer(ledger.activePump);
+		this.turnWaitStatus.clear();
 		this.forgetQueuedSteers(ledger);
 		ledger.activePump = undefined;
 		ledger.inFlightPrompt = undefined;

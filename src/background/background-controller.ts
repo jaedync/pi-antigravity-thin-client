@@ -16,6 +16,7 @@ import {
 } from "../ui/background-activity.ts";
 import { type ActivitySnapshot, AgyActivityWatcher } from "./activity-watcher.ts";
 import { type AutonomousTurn, formatDuration, singleLine } from "./agy-activity.ts";
+import type { TurnBlockingWorkSummary } from "./turn-wait-status.ts";
 
 const USAGE_FOLLOWUP_POLL_MS = 150;
 
@@ -28,20 +29,53 @@ export interface BackgroundCoordinatorLike {
 	getLastAgyTurnEndStep?(agySessionId: string): number | undefined;
 }
 
-function recordedStartSteps(ctx: ExtensionContext | undefined, agySessionId: string): Set<number> {
-	const steps = new Set<number>();
-	if (!ctx) return steps;
+interface RecordedStepsCacheEntry {
+	readonly steps: Set<number>;
+	scannedCount: number;
+	lastEntryRef: unknown;
+}
+
+/**
+ * Returns recorded autonomous start steps for `agySessionId`, scanning only entries
+ * appended since the last scan of this `sessionManager` instance (O(1) amortized).
+ */
+function loadRecordedStartSteps(
+	cache: WeakMap<object, Map<string, RecordedStepsCacheEntry>>,
+	ctx: ExtensionContext | undefined,
+	agySessionId: string,
+): Set<number> {
+	if (!ctx) return new Set<number>();
+	const sm = ctx.sessionManager;
+	let byAgy = cache.get(sm);
+	if (!byAgy) {
+		byAgy = new Map();
+		cache.set(sm, byAgy);
+	}
+	let entry = byAgy.get(agySessionId);
 	try {
-		for (const entry of ctx.sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== AUTONOMOUS_ENTRY_TYPE) continue;
-			if (isAutonomousEntryData(entry.data) && entry.data.agySessionId === agySessionId) {
-				steps.add(entry.data.startStep);
+		const entries = sm.getEntries();
+		const canIncrement =
+			entry !== undefined &&
+			entries.length >= entry.scannedCount &&
+			(entry.scannedCount === 0 || entries[entry.scannedCount - 1] === entry.lastEntryRef);
+		if (!entry || !canIncrement) {
+			entry = { steps: new Set<number>(), scannedCount: 0, lastEntryRef: undefined };
+			byAgy.set(agySessionId, entry);
+		}
+		for (let i = entry.scannedCount; i < entries.length; i++) {
+			const item = entries[i];
+			if (item.type !== "custom" || item.customType !== AUTONOMOUS_ENTRY_TYPE) continue;
+			if (isAutonomousEntryData(item.data) && item.data.agySessionId === agySessionId) {
+				entry.steps.add(item.data.startStep);
 			}
 		}
+		entry.scannedCount = entries.length;
+		entry.lastEntryRef = entries.length > 0 ? entries[entries.length - 1] : undefined;
+		return entry.steps;
 	} catch {
 		// A replaced session context cannot be read any more; nothing to skip then.
+		return entry?.steps ?? new Set<number>();
 	}
-	return steps;
 }
 
 /**
@@ -53,6 +87,7 @@ export class BackgroundActivityController {
 	private readonly pi: Pick<ExtensionAPI, "appendEntry">;
 	private readonly coordinator: BackgroundCoordinatorLike;
 	private readonly view = new BackgroundActivityView();
+	private readonly recordedStepsCache = new WeakMap<object, Map<string, RecordedStepsCacheEntry>>();
 	private watcher: AgyActivityWatcher | undefined;
 	private snapshot: ActivitySnapshot | undefined;
 	private live: LiveActivity | undefined;
@@ -130,11 +165,17 @@ export class BackgroundActivityController {
 
 	/** Clears live out-of-turn activity (for example when the user starts a new turn). */
 	clearLive(): void {
+		const hadLive =
+			this.live !== undefined ||
+			this.liveExpiry !== undefined ||
+			this.usagePollTimer !== undefined;
 		this.live = undefined;
 		if (this.liveExpiry) clearTimeout(this.liveExpiry);
 		this.liveExpiry = undefined;
 		this.clearUsagePollTimer();
-		this.render();
+		if (hadLive) {
+			this.render();
+		}
 	}
 
 	/** Follows the agy conversation behind the current Pi session. */
@@ -157,7 +198,7 @@ export class BackgroundActivityController {
 		}
 		if (this.watcher?.agySessionId === agySessionId) return;
 		this.stop();
-		const recorded = recordedStartSteps(ctx, agySessionId);
+		const recorded = loadRecordedStartSteps(this.recordedStepsCache, ctx, agySessionId);
 		const watcher = new AgyActivityWatcher({
 			agySessionId,
 			systemDir: path.join(
@@ -232,6 +273,35 @@ export class BackgroundActivityController {
 	}
 
 	/**
+	 * Reuses the active incremental watcher to report counts and an optional label for
+	 * turn-blocking background work. Returns `undefined` when not watching `agySessionId`.
+	 */
+	turnBlockingWorkSummary(agySessionId: string): TurnBlockingWorkSummary | undefined {
+		const watcher = this.watcher;
+		if (!watcher || watcher.agySessionId !== agySessionId) return undefined;
+		try {
+			return watcher.turnBlockingWorkSummary();
+		} catch {
+			return { tasks: 0, subagents: 0, swarmWorkers: 0 };
+		}
+	}
+
+	/**
+	 * Reuses the active incremental watcher to report whether agy has ANY pending background
+	 * work (including daemons, parked swarm workers, and autonomous turns) for idle release.
+	 * Returns `undefined` when not watching `agySessionId`.
+	 */
+	hasPendingWork(agySessionId: string): boolean | undefined {
+		const watcher = this.watcher;
+		if (!watcher || watcher.agySessionId !== agySessionId) return undefined;
+		try {
+			return watcher.hasPendingWork();
+		} catch {
+			return true;
+		}
+	}
+
+	/**
 	 * Marks turns already present in the transcript when a Pi-owned ACP turn ends so
 	 * work that streamed live inside `session/prompt` (agy >= 1.5.20) is never duplicated
 	 * as an out-of-turn autonomous card.
@@ -294,6 +364,7 @@ export class BackgroundActivityController {
 			this.render();
 		}
 		this.pi.appendEntry(AUTONOMOUS_ENTRY_TYPE, toAutonomousEntryData(agySessionId, turn));
+		this.recordedStepsCache.get(ctx.sessionManager)?.get(agySessionId)?.steps.add(turn.startStep);
 		if (ctx.hasUI) {
 			ctx.ui.notify("Antigravity continued on its own", "info");
 		}

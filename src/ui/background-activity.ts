@@ -42,7 +42,10 @@ export const AUTONOMOUS_ENTRY_TYPE = "antigravity-autonomous";
 const WIDGET_KEY = "antigravity-background";
 const STATUS_KEY = "antigravity-background";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SPINNER_INTERVAL_MS = 120;
+/** Fast spinner cadence while an autonomous live token stream is actively arriving. */
+export const LIVE_SPINNER_INTERVAL_MS = 120;
+/** Low-CPU 1 Hz cadence when only background tasks, timers, subagents, or swarm workers wait. */
+export const IDLE_SPINNER_INTERVAL_MS = 1_000;
 
 /** After this long without an update, live activity is no longer shown. */
 export const LIVE_STALE_MS = 20_000;
@@ -66,6 +69,76 @@ export interface ActivityDisplay extends ActivitySnapshot {
 
 export function isLiveFresh(live: LiveActivity | undefined, now: number): live is LiveActivity {
 	return live !== undefined && now - live.lastAtMs < LIVE_STALE_MS;
+}
+
+/**
+ * Desired redraw interval for the background activity widget:
+ * - `120ms` while an autonomous live token stream is fresh,
+ * - `1000ms` (1 Hz) while background tasks, subagents, swarm workers, or an autonomous turn are active,
+ * - `undefined` (no timer) when nothing in the widget needs ticking (empty or only finished lingering items).
+ */
+export function widgetTickIntervalMs(snapshot: ActivityDisplay, now: number): number | undefined {
+	if (isLiveFresh(snapshot.live, now)) return LIVE_SPINNER_INTERVAL_MS;
+	const hasRunningTask = snapshot.tasks.some((task) => !task.finished);
+	const hasWorkingSubagent = (snapshot.subagents ?? []).some((status) => status.state === "working");
+	const hasActiveSwarm = (snapshot.swarmMembers ?? []).some(
+		(status) => status.state === "working" || status.state === "parked",
+	);
+	if (hasRunningTask || hasWorkingSubagent || hasActiveSwarm || snapshot.runningTurn) {
+		return IDLE_SPINNER_INTERVAL_MS;
+	}
+	return undefined;
+}
+
+function displaySnapshotKey(snapshot: ActivityDisplay, now: number): string {
+	const live = isLiveFresh(snapshot.live, now) ? snapshot.live : undefined;
+	return JSON.stringify({
+		agySessionId: snapshot.agySessionId,
+		tasks: snapshot.tasks.map((task) => [
+			task.taskId,
+			task.kind,
+			task.timerSeconds,
+			task.summary,
+			task.description,
+			task.startedAtMs,
+			task.finished?.outcome,
+			task.finished?.exitCode,
+			task.finished?.atMs,
+		]),
+		subagents: (snapshot.subagents ?? []).map((status) => [
+			status.conversationId,
+			status.role,
+			status.typeName,
+			status.state,
+			status.activity,
+			status.model,
+			status.requestedModel,
+			status.startedAtMs,
+			status.lastAtMs,
+		]),
+		swarmMembers: (snapshot.swarmMembers ?? []).map((status) => [
+			status.conversationId,
+			status.name,
+			status.role,
+			status.state,
+			status.activity,
+			status.model,
+			status.requestedModel,
+			status.startedAtMs,
+			status.lastAtMs,
+		]),
+		logTails: [...snapshot.logTails.entries()],
+		runningTurn: snapshot.runningTurn
+			? [
+					snapshot.runningTurn.startStep,
+					snapshot.runningTurn.startedAtMs,
+					snapshot.runningTurn.actions.length,
+				]
+			: undefined,
+		live: live
+			? [live.startedAtMs, live.text, live.tool, live.toolCalls, live.thinking]
+			: undefined,
+	});
 }
 
 /** The theme methods these renderers use; Pi's `Theme` satisfies it. */
@@ -463,22 +536,37 @@ class ActivityWidgetComponent implements Component {
 	private snapshot: ActivityDisplay;
 	private readonly theme: ThemeLike;
 	private readonly requestRender: () => void;
-	private readonly timer: NodeJS.Timeout;
+	private timer: NodeJS.Timeout | undefined;
+	private intervalMs: number | undefined;
 	private frame = 0;
 
 	constructor(snapshot: ActivityDisplay, theme: ThemeLike, requestRender: () => void) {
 		this.snapshot = snapshot;
 		this.theme = theme;
 		this.requestRender = requestRender;
+		this.syncTimer();
+	}
+
+	private syncTimer(now = Date.now()): void {
+		const desired = widgetTickIntervalMs(this.snapshot, now);
+		if (desired === this.intervalMs) return;
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = undefined;
+		}
+		this.intervalMs = desired;
+		if (desired === undefined) return;
 		this.timer = setInterval(() => {
 			this.frame++;
+			this.syncTimer();
 			this.requestRender();
-		}, SPINNER_INTERVAL_MS);
+		}, desired);
 		this.timer.unref?.();
 	}
 
 	update(snapshot: ActivityDisplay): void {
 		this.snapshot = snapshot;
+		this.syncTimer();
 		this.requestRender();
 	}
 
@@ -491,7 +579,11 @@ class ActivityWidgetComponent implements Component {
 	invalidate(): void {}
 
 	dispose(): void {
-		clearInterval(this.timer);
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = undefined;
+		}
+		this.intervalMs = undefined;
 	}
 }
 
@@ -500,10 +592,13 @@ export class BackgroundActivityView {
 	private component: ActivityWidgetComponent | undefined;
 	private shownIn: ExtensionContext | undefined;
 	private latest: ActivityDisplay | undefined;
+	private lastStatus: string | undefined;
+	private lastDisplayKey: string | undefined;
 
 	show(ctx: ExtensionContext | undefined, snapshot: ActivityDisplay): void {
 		this.latest = snapshot;
 		if (!ctx?.hasUI) return;
+		const now = Date.now();
 		const subagents = snapshot.subagents ?? [];
 		const swarmMembers = snapshot.swarmMembers ?? [];
 		const activeSwarm = swarmMembers.filter((status) => status.state === "working" || status.state === "parked");
@@ -511,20 +606,33 @@ export class BackgroundActivityView {
 			snapshot.tasks.filter((task) => !task.finished).length +
 			subagents.filter((status) => status.state === "working").length +
 			activeSwarm.length;
-		const working = Boolean(snapshot.runningTurn) || isLiveFresh(snapshot.live, Date.now());
+		const working = Boolean(snapshot.runningTurn) || isLiveFresh(snapshot.live, now);
 		const visible = snapshot.tasks.length > 0 || subagents.length > 0 || swarmMembers.length > 0 || working;
 		if (!visible) {
-			this.clear();
+			if (this.shownIn || this.component) {
+				this.clear();
+			}
 			return;
 		}
 		const badge = working ? "agy ⚙ on its own" : `agy ⏳ ${running}`;
-		ctx.ui.setStatus(STATUS_KEY, running > 0 || working ? badge : undefined);
+		const nextStatus = running > 0 || working ? badge : undefined;
+		const nextDisplayKey = displaySnapshotKey(snapshot, now);
 		if (this.component && this.shownIn === ctx) {
-			this.component.update(snapshot);
+			if (nextStatus !== this.lastStatus) {
+				this.lastStatus = nextStatus;
+				ctx.ui.setStatus(STATUS_KEY, nextStatus);
+			}
+			if (nextDisplayKey !== this.lastDisplayKey) {
+				this.lastDisplayKey = nextDisplayKey;
+				this.component.update(snapshot);
+			}
 			return;
 		}
 		this.clear();
 		this.shownIn = ctx;
+		this.lastStatus = nextStatus;
+		this.lastDisplayKey = nextDisplayKey;
+		ctx.ui.setStatus(STATUS_KEY, nextStatus);
 		ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
 			this.component?.dispose();
 			this.component = new ActivityWidgetComponent(this.latest ?? snapshot, theme, () => tui.requestRender());
@@ -540,5 +648,7 @@ export class BackgroundActivityView {
 		this.component?.dispose();
 		this.component = undefined;
 		this.shownIn = undefined;
+		this.lastStatus = undefined;
+		this.lastDisplayKey = undefined;
 	}
 }
