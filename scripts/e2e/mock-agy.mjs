@@ -91,8 +91,42 @@ const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update"
 /** Prompts agy is still working on, by conversation; `session/cancel` ends them. */
 const runningPrompts = new Map();
 
+/** Watchers (`IsDaemon: true`) this process runs, by conversation: agy cancels them when it ends. */
+const watchers = new Map();
+const systemDir = (id) => path.join(geminiDir, "antigravity-cli", "brain", id, ".system_generated");
+
+function startWatcher(id, text) {
+	const logs = path.join(systemDir(id), "logs");
+	fs.mkdirSync(logs, { recursive: true });
+	const file = path.join(logs, "transcript.jsonl");
+	const first = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").length : 0;
+	const taskId = `${id}/task-${first + 2}`;
+	const created_at = new Date().toISOString();
+	const steps = [
+		{ step_index: first, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at, content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` },
+		{ step_index: first + 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at, tool_calls: [{ name: "run_command", args: { CommandLine: '"inbox watch --once"', IsDaemon: "true", toolSummary: '"Watch the inbox"' } }] },
+		{ step_index: first + 2, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at, content: `Tool is running as a background task with task id: ${taskId}\nTask Description: inbox watch --once` },
+	];
+	fs.appendFileSync(file, steps.map((step) => `${JSON.stringify(step)}\n`).join(""));
+	watchers.set(id, taskId);
+}
+
+function cancelWatcher(id) {
+	const taskId = watchers.get(id);
+	if (!taskId) return;
+	watchers.delete(id);
+	const dir = path.join(systemDir(id), "messages");
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, `canceled-${path.basename(taskId)}.json`), JSON.stringify({
+		id: `canceled-${path.basename(taskId)}`, recipient: id, sender: taskId, timestamp: new Date().toISOString(), hideFromUser: true,
+		renderDetails: { messageTitle: "Watch the inbox was canceled" },
+		content: `Task id "${taskId}" was canceled with result:\nTool execution was canceled`,
+	}));
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("close", () => {
+	for (const id of [...watchers.keys()]) cancelWatcher(id);
 	closeAllConversationDbs();
 	process.exit(0);
 });
@@ -204,6 +238,7 @@ rl.on("line", (line) => {
 				update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Background deploy started." } });
 				return;
 			}
+			if (text.startsWith("start a watcher")) startWatcher(p.sessionId, text);
 			const superseded = runningPrompts.get(p.sessionId);
 			if (superseded !== undefined) {
 				runningPrompts.delete(p.sessionId);
@@ -228,7 +263,10 @@ rl.on("line", (line) => {
 		}
 		case "session/close":
 			log({ method: msg.method, sessionId: p.sessionId });
-			if (p.sessionId) closeConversationDb(p.sessionId);
+			if (p.sessionId) {
+				cancelWatcher(p.sessionId);
+				closeConversationDb(p.sessionId);
+			}
 			return reply({});
 		default:
 			log({ method: msg.method, sessionId: p.sessionId });

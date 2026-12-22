@@ -541,10 +541,14 @@ function isMessageDelivery(step: TranscriptStep): boolean {
  * A turn ends with a model response without tool calls. A message delivered after
  * such an end starts an autonomous turn; a prompt from the client (`USER_INPUT`)
  * interrupts it. Messages delivered inside a running turn only add triggers.
+ *
+ * `overStep` is the newest step from when Pi's last turn ended, by itself or with
+ * Esc: every turn that was open then is over, also when agy wrote no end for it.
  */
 export function deriveAgyActivity(
 	steps: readonly TranscriptStep[],
 	messages: readonly TaskMessage[],
+	overStep = -1,
 ): AgyActivity {
 	const ordered = [...steps].sort((a, b) => a.index - b.index);
 	// Notes per task in time order; the first terminal one ends the task.
@@ -821,7 +825,14 @@ export function deriveAgyActivity(
 		current = undefined;
 	};
 
+	const endWithPiTurn = () => {
+		closeCurrent("interrupted", overStep);
+		inTurn = false;
+	};
+	let previousStep = -1;
 	for (const step of ordered) {
+		if (previousStep <= overStep && step.index > overStep) endWithPiTurn();
+		previousStep = step.index;
 		if (step.type === "USER_INPUT") {
 			lastUserInputStep = step.index;
 			closeCurrent("interrupted", step.index - 1, step.createdAtMs);
@@ -890,6 +901,7 @@ export function deriveAgyActivity(
 			inTurn = false;
 		}
 	}
+	if (previousStep <= overStep) endWithPiTurn();
 	if (current) {
 		turns.push(current);
 	}

@@ -150,6 +150,20 @@ describe("agy activity from local files", () => {
 		assert.equal(interrupted.turns[0].endStep, 9);
 	});
 
+	it("a turn that was open when Pi's turn ended is over, and the next message starts a new one", () => {
+		const note = (step: number) => JSON.stringify({ step_index: step, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-25T13:55:16Z sender=${CONV}/task-6 priority=MESSAGE_PRIORITY_HIGH content=Der Timer ist abgelaufen.\n</SYSTEM_MESSAGE>` });
+		const works = (step: number) => JSON.stringify({ step_index: step, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "", tool_calls: [{ name: "run_command", args: { CommandLine: "\"make\"" } }] });
+		const states = (lines: string[], overStep?: number) => deriveAgyActivity(steps(lines), [], overStep).turns.map((turn) => [turn.startStep, turn.state]);
+		// Esc in a turn that a message started, or in one that the user started: agy writes no end.
+		const own = [...transcriptLines().slice(0, 8), note(8), works(9)];
+		const typed = [...transcriptLines().slice(0, 5), works(5)];
+		assert.deepEqual(states(own, 7), [[8, "running"]]);
+		assert.deepEqual(states(own, 9), [[8, "interrupted"]]);
+		assert.deepEqual(states([...own, note(10), works(11)], 9), [[8, "interrupted"], [10, "running"]]);
+		assert.deepEqual(states([...typed, note(6), works(7)]), [], "inside the typed turn, as far as the notes say");
+		assert.deepEqual(states([...typed, note(6), works(7)], 5), [[6, "running"]]);
+	});
+
 	it("keeps a task running after a progress note and shows that note as trigger", () => {
 		const lines = transcriptLines().slice(0, 4);
 		lines.push(

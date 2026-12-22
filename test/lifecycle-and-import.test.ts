@@ -23,6 +23,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
 import { BackgroundActivityController } from "../src/background/background-controller.ts";
+import { LiveWorkStore } from "../src/background/live-work-store.ts";
+import { UPDATE_HOLD_EVENT } from "../src/background/update-hold.ts";
 import { ANTIGRAVITY_PROVIDER_ID } from "../src/catalog/model-discovery.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
 import antigravityBridgeExtension from "../src/index.ts";
@@ -630,6 +632,79 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			background.clearLive();
 			assert.equal(session1.ui.widgets.at(-1)?.active, false, "live widget clears immediately on clearLive()");
 			assert.equal(session1.ui.statuses.at(-1)?.text, undefined, "live status badge clears immediately on clearLive()");
+		} finally {
+			background.stop();
+			await coordinator.dispose();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("holds an update of its Pi session while agy works on its own, and lets go when that ends or the session stops", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bg-hold-"));
+		const geminiDir = path.join(root, ".gemini");
+		const mockAgy = writeLifecycleMockAgy(root, geminiDir, path.join(root, "calls.log"));
+		const harness = createExtensionHarness();
+		const broker = new AgyTurnMirrorBroker();
+		const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, agyBin: mockAgy, geminiDir };
+		const coordinator = new TurnCoordinator(harness.pi, new AcpProcessManager(), broker, config);
+		const holds: Array<{ sessionId: unknown; held: boolean }> = [];
+		const events = {
+			emit: (channel: string, data: unknown) => {
+				if (channel === UPDATE_HOLD_EVENT && isRecord(data)) {
+					holds.push({ sessionId: data.sessionId, held: data.waitsFor !== undefined });
+				}
+			},
+			on: () => () => {},
+		};
+		const store = new LiveWorkStore(() => path.join(root, "live-work"));
+		const background = new BackgroundActivityController({ ...harness.pi, events }, coordinator, store);
+
+		try {
+			const session = createUiContext({ cwd: root, piSessionId: "pi-hold-1" });
+			coordinator.setActiveContext(session.ctx);
+			await runOneCoordinatorTurn(coordinator, broker, "pi-hold-1", "start");
+			const agyId = coordinator.getTelemetrySnapshot("pi-hold-1").agySessionId;
+			assert.ok(agyId);
+			background.sync(session.ctx);
+			assert.deepEqual(holds, [], "an idle conversation holds nothing");
+
+			background.stop();
+			const transcriptFile = writeRunningTaskTranscript(geminiDir, agyId);
+			// This process started it: from now on, not on the day of the sample.
+			const soon = new Date(Date.now() + 60_000).toISOString().slice(0, 16);
+			fs.writeFileSync(transcriptFile, fs.readFileSync(transcriptFile, "utf8").replaceAll("2026-11-26T10:00", soon));
+			background.sync(session.ctx);
+			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: true }], "a finite task");
+			assert.deepEqual(store.records.read("pi-hold-1")?.value.tasks, [{ taskId: "task-2", command: "sleep 60" }]);
+			appendFinishedAutonomousTurn(transcriptFile, agyId, 4, "Done");
+			await sleep(1_200);
+			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: false }]);
+			assert.equal(store.records.read("pi-hold-1"), undefined);
+
+			/** A turn of agy's own that a message started, with a command that still runs. */
+			const startOwnTurn = (startStep: number) => {
+				const created_at = new Date().toISOString();
+				const step = (index: number, rest: object) => `${JSON.stringify({ step_index: startStep + index, status: "DONE", created_at, ...rest })}\n`;
+				fs.appendFileSync(transcriptFile, step(0, { source: "SYSTEM", type: "SYSTEM_MESSAGE", content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${created_at} sender=other priority=MESSAGE_PRIORITY_HIGH content=hello\n</SYSTEM_MESSAGE>` })
+					+ step(1, { source: "MODEL", type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"make"', WaitMsBeforeAsync: "90000" } }] }));
+			};
+			startOwnTurn(6);
+			await sleep(1_200);
+			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: true }], "a turn of its own");
+			background.noteTurnEnded(agyId);
+			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: false }], "Esc in a Pi turn ended it too");
+			background.onOutOfTurnUpdate(agyId, { sessionUpdate: "tool_call_update", toolCallId: "c", status: "failed" });
+			assert.deepEqual([holds, store.records.read("pi-hold-1")], [[], undefined], "a late update is no work");
+
+			background.stop();
+			background.sync(session.ctx);
+			assert.deepEqual([holds, store.records.read("pi-hold-1")], [[], undefined], "nor is the turn back after another model");
+
+			startOwnTurn(8);
+			background.end();
+			assert.deepEqual(holds, [{ sessionId: "pi-hold-1", held: true }, { sessionId: "pi-hold-1", held: false }]);
+			const left = store.records.read("pi-hold-1")?.value;
+			assert.deepEqual([left?.ownTurn, left?.ended], [true, true], "Pi ended while agy worked: the next Pi reads it");
 		} finally {
 			background.stop();
 			await coordinator.dispose();

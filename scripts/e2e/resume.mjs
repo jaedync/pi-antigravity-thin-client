@@ -18,7 +18,8 @@
  * reattach with `session/resume` and send only the typed text. Then a forked Pi
  * session must refuse after the original went on, and `/agy sessions` must import
  * the conversation and continue it. Last, a new Pi session stops a turn after agy
- * ran a tool; the next prompt must go on in the same agy conversation.
+ * ran a tool; the next prompt must go on in the same agy conversation. And when Pi
+ * restarts or is killed while a watcher runs, the session must go on by itself, once.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import * as assert from "node:assert/strict";
@@ -385,6 +386,50 @@ async function main() {
 	});
 	await quit(target);
 
+	// 11. Pi restarts while a watcher (`IsDaemon: true`) runs: agy cancels it, and the session goes on by itself.
+	target = await startPi([]);
+	mark = calls().length;
+	await type(target, "start a watcher omicron");
+	await waitFor(target, /turn=1 heard: start a watcher omicron/);
+	const watchedConversation = prompts(mark)[0]?.sessionId;
+	await quit(target);
+	target = await startPi(["--continue"]);
+	mark = calls().length;
+	await waitFor(target, /turn=2 heard: Pi restarted/);
+	show("11: Pi restarted while a watcher ran", target);
+	const wake = prompts(mark);
+	check("11 the session goes on by itself in the same agy conversation", () => {
+		assert.equal(wake.length, 1);
+		assert.equal(wake[0].sessionId, watchedConversation);
+	});
+	check("11 the agent reads which watcher ended and its command", () =>
+		assert.match(wake[0].prompt[0].text, /ended 1 of your background tasks\.[\s\S]*- task-2: Watch the inbox\n {2}inbox watch --once/));
+	const reports = () => fs.readdirSync(path.join(env.agentDir, "cache", "antigravity-live-work")).filter((name) => name.endsWith(".ended.json"));
+	for (let wait = 0; wait < 50 && reports().length > 0; wait++) await sleep(100);
+	check("11 the report is gone once the turn worked", () => assert.deepEqual(reports(), []));
+	await quit(target);
+	target = await startPi(["--continue"]);
+	mark = calls().length;
+	await sleep(5_000);
+	check("11 it is told once", () => assert.equal(prompts(mark).length, 0));
+
+	// 12. The same when Pi is killed, so that nothing ends in order.
+	await type(target, "start a watcher pi");
+	await waitFor(target, /turn=3 heard: start a watcher pi/);
+	await sleep(2_000);
+	mark = calls().length;
+	process.kill(Number(tmux("display-message", "-p", "-t", target, "#{pane_pid}").trim()), "SIGKILL");
+	while (hasSession(target)) await sleep(100);
+	target = await startPi(["--continue"]);
+	await waitFor(target, /turn=4 heard: Pi restarted/);
+	const wakeAfterKill = prompts(mark);
+	check("12 a killed session goes on by itself in the same agy conversation", () => {
+		assert.equal(wakeAfterKill.length, 1);
+		assert.equal(wakeAfterKill[0].sessionId, watchedConversation);
+		assert.match(wakeAfterKill[0].prompt[0].text, /ended 1 of your background tasks/);
+	});
+	await quit(target);
+
 	check("only the expected prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
@@ -400,6 +445,10 @@ async function main() {
 			...typedPrompt("steer mid tool mu"),
 			...typedPrompt("run a background task nu"),
 			...typedPrompt("steer during bg xi"),
+			...typedPrompt("start a watcher omicron"),
+			...wake.map((call) => call.prompt),
+			...typedPrompt("start a watcher pi"),
+			...wakeAfterKill.map((call) => call.prompt),
 		]));
 }
 

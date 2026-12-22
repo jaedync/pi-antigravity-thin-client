@@ -17,6 +17,9 @@ import {
 import { type ActivitySnapshot, AgyActivityWatcher } from "./activity-watcher.ts";
 import { type AutonomousTurn, formatDuration, singleLine } from "./agy-activity.ts";
 import type { TurnBlockingWorkSummary } from "./turn-wait-status.ts";
+import { LiveWork, type WorkSession } from "./live-work.ts";
+import type { LiveWorkStore } from "./live-work-store.ts";
+import { UpdateHold } from "./update-hold.ts";
 
 const USAGE_FOLLOWUP_POLL_MS = 150;
 
@@ -85,17 +88,33 @@ function loadRecordedStartSteps(
  */
 export class BackgroundActivityController {
 	private readonly pi: Pick<ExtensionAPI, "appendEntry">;
+	private readonly work: LiveWork;
 	private readonly coordinator: BackgroundCoordinatorLike;
 	private readonly view = new BackgroundActivityView();
 	private readonly recordedStepsCache = new WeakMap<object, Map<string, RecordedStepsCacheEntry>>();
+	/** Per agy conversation, the step up to which every turn is over. */
+	private readonly overSteps = new Map<string, number>();
 	private watcher: AgyActivityWatcher | undefined;
+	/** The Pi session of the watched conversation. */
+	private session: WorkSession | undefined;
 	private snapshot: ActivitySnapshot | undefined;
 	private live: LiveActivity | undefined;
 	private liveExpiry: NodeJS.Timeout | undefined;
 	private usagePollTimer: NodeJS.Timeout | undefined;
 
-	constructor(pi: Pick<ExtensionAPI, "appendEntry">, coordinator: BackgroundCoordinatorLike) {
+	constructor(
+		pi: Pick<ExtensionAPI, "appendEntry"> & Partial<Pick<ExtensionAPI, "events">>,
+		coordinator: BackgroundCoordinatorLike,
+		liveWork?: LiveWorkStore,
+	) {
 		this.pi = pi;
+		this.work = new LiveWork(new UpdateHold(pi), liveWork, (text) => {
+			try {
+				this.coordinator.getActiveContext()?.ui.notify(text, "warning");
+			} catch {
+				// The session was replaced, and its screen with it.
+			}
+		});
 		this.coordinator = coordinator;
 	}
 
@@ -215,9 +234,16 @@ export class BackgroundActivityController {
 				this.render();
 			},
 			onTurnFinished: (turn) => this.record(agySessionId, turn),
+			overStep: this.overSteps.get(agySessionId),
 			alreadyRecorded: (startStep) => recorded.has(startStep),
 		});
 		this.watcher = watcher;
+		this.session = {
+			piSessionId,
+			agySessionId,
+			interactive: ctx.hasUI,
+			isAlive: () => this.coordinator.isAgySessionAlive(agySessionId),
+		};
 		watcher.start();
 	}
 
@@ -309,7 +335,17 @@ export class BackgroundActivityController {
 	noteTurnEnded(agySessionId: string): void {
 		const watcher = this.watcher;
 		if (!watcher || watcher.agySessionId !== agySessionId) return;
-		watcher.suppressKnownTurns();
+		this.overSteps.set(agySessionId, watcher.suppressKnownTurns(this.coordinator.getLastAgyTurnEndStep?.(agySessionId)));
+	}
+
+	/** Pi ends the session, and agy's process with it: what runs now is on record for the next Pi. */
+	end(): void {
+		try {
+			this.watcher?.poll();
+		} finally {
+			this.work.end();
+			this.stop();
+		}
 	}
 
 	stop(): void {
@@ -320,12 +356,14 @@ export class BackgroundActivityController {
 		if (this.liveExpiry) clearTimeout(this.liveExpiry);
 		this.liveExpiry = undefined;
 		this.clearUsagePollTimer();
+		this.work.forget();
 		this.view.clear();
 	}
 
 	private render(): void {
 		const watcher = this.watcher;
 		if (!watcher) return;
+		if (this.session) this.work.update(this.session, this.snapshot, this.live?.lastAtMs);
 		const ctx = this.coordinator.getActiveContext();
 		if (!ctx || ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) {
 			this.view.clear();

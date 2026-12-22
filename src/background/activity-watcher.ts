@@ -200,6 +200,8 @@ export interface ActivityWatcherOptions {
 	onSnapshot: (snapshot: ActivitySnapshot) => void;
 	/** Called once per finished or interrupted autonomous turn. */
 	onTurnFinished: (turn: AutonomousTurn) => void;
+	/** Turns up to this step are over: an earlier watcher saw a Pi turn end then. */
+	overStep?: number;
 	/** Turns already recorded in the Pi session (by start step). */
 	alreadyRecorded?: (startStep: number) => boolean;
 	pollMs?: number;
@@ -249,6 +251,8 @@ export class AgyActivityWatcher {
 	private readonly emittedTurns = new Set<number>();
 	private readonly truncatedTurnWait = new Map<number, { firstSeenAtMs: number; polls: number }>();
 	private baselineStep: number | undefined;
+	/** The newest step from when Pi's last turn ended. */
+	private overStep: number;
 	private timer: NodeJS.Timeout | undefined;
 	private lastSnapshotKey = "";
 	private activityDirty = true;
@@ -257,6 +261,7 @@ export class AgyActivityWatcher {
 	constructor(options: ActivityWatcherOptions) {
 		this.options = options;
 		this.agySessionId = options.agySessionId;
+		this.overStep = options.overStep ?? -1;
 		this.transcript = new TranscriptReader(path.join(options.systemDir, "logs"));
 	}
 
@@ -280,6 +285,7 @@ export class AgyActivityWatcher {
 			this.activity = deriveAgyActivity(
 				[...this.transcript.steps.values()],
 				[...this.messages.values()],
+				this.overStep,
 			);
 			this.activityDirty = false;
 		}
@@ -582,19 +588,26 @@ export class AgyActivityWatcher {
 	 * Marks every currently visible autonomous turn (running or finished) as already
 	 * covered by the Pi turn that just ended, so a late transcript flush does not emit
 	 * a duplicate out-of-turn card for work that streamed live inside `session/prompt`.
+	 * A turn that is still open ended with it. `coveredStep` is agy's newest step, which
+	 * the transcript can still lack. Returns the step up to which all turns are over.
 	 */
-	suppressKnownTurns(): void {
+	suppressKnownTurns(coveredStep = -1): number {
 		let activity: AgyActivity;
 		try {
+			this.transcript.read();
+			this.overStep = coveredStep;
+			for (const step of this.transcript.steps.keys()) this.overStep = Math.max(this.overStep, step);
+			this.activityDirty = true;
 			activity = this.refresh();
 		} catch {
-			return;
+			return this.overStep;
 		}
 		for (const turn of activity.turns) {
 			this.emittedTurns.add(turn.startStep);
 			this.truncatedTurnWait.delete(turn.startStep);
 		}
 		this.publishSnapshot(activity);
+		return this.overStep;
 	}
 
 	poll(): void {

@@ -19,6 +19,8 @@ import {
 	resolveAgyBinary,
 } from "./acp/binary-resolver.ts";
 import { BackgroundActivityController } from "./background/background-controller.ts";
+import { LiveWorkStore } from "./background/live-work-store.ts";
+import { RestartWake } from "./background/restart-wake.ts";
 import { AcpProcessManager } from "./acp/process-manager.ts";
 import {
 	ANTIGRAVITY_API_ID,
@@ -297,7 +299,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	// 2b. What agy does between Pi turns (background tasks, turns it takes on its own):
 	// a live widget and session cards. Display only; nothing goes to agy or the model.
-	const background = new BackgroundActivityController(pi, coordinator);
+	const liveWork = new LiveWorkStore(() => path.join(resolvePiAgentDir(), "cache", "antigravity-live-work"));
+	const background = new BackgroundActivityController(pi, coordinator, liveWork);
 	mirrorBroker.setEmptyResultNote((context) => background.emptyResultNote(context));
 	coordinator.setOutOfTurnListener((agySessionId, update) => background.onOutOfTurnUpdate(agySessionId, update));
 	coordinator.setTurnBlockingWorkChecker((agySessionId) => background.hasTurnBlockingWork(agySessionId));
@@ -367,10 +370,13 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		return { skillPaths: skillDirs };
 	});
 
+	// Fork: a restart ends agy's watchers; the session must hear of it (see restart-wake.ts).
+	const restartWake = new RestartWake(pi, liveWork);
+
 	// 5. 会话生命周期与状态栏同步钩子
 	let activePiSessionId: string | undefined;
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		let nextPiSessionId: string | undefined;
 		try {
 			nextPiSessionId = ctx.sessionManager?.getSessionId?.();
@@ -399,6 +405,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		coordinator.setActiveContext(ctx);
 		toolActivation.syncForContext(ctx, currentConfig);
 		background.sync(ctx);
+		restartWake.check(ctx, event.reason);
 		idleReleaser.ensureRunning();
 
 		if (invalidatePrevious) {
@@ -496,11 +503,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
 
-	pi.on("agent_end", (_event, ctx) => {
+	pi.on("agent_end", (event, ctx) => {
+		restartWake.agentEnded(event.messages);
 		// 若用户在本地工具执行间隙按下 Esc 中断退出，同步结算挂起的后台 MCP 请求并异步发送 session/cancel
 		coordinator.cancelActiveTurnForPiSession(ctx.sessionManager.getSessionId());
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
+
+	pi.on("agent_settled", (_event, ctx) => restartWake.agentSettled(ctx));
 
 	pi.on("session_compact", async (_event, ctx) => {
 		// 上下文压缩完成后关闭旧 ACP 会话，使下一轮请求自动携带压缩摘要开启轻装新会话
@@ -518,9 +528,13 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async () => {
 		activePiSessionId = undefined;
 		idleReleaser.stop();
-		background.stop();
-		backgroundRefreshController?.abort();
-		backgroundRefreshController = undefined;
-		await coordinator.dispose();
+		restartWake.stop();
+		try {
+			background.end();
+		} finally {
+			backgroundRefreshController?.abort();
+			backgroundRefreshController = undefined;
+			await coordinator.dispose();
+		}
 	});
 }
