@@ -1,7 +1,6 @@
 import * as path from "node:path";
 import type { TextContent } from "@earendil-works/pi-ai";
 import {
-	generateDiffString,
 	getLanguageFromPath,
 	highlightCode,
 	renderDiff,
@@ -13,6 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { formatAgyModel } from "../ui/background-activity.ts";
+import { type AgyDiffPayload, editDiffLines } from "./agy-edit-diff.ts";
 
 export const AGY_MIRROR_TOOL_NAMES = [
 	"agy_read",
@@ -25,12 +25,6 @@ export const AGY_MIRROR_TOOL_NAMES = [
 ] as const;
 
 export type AgyMirrorToolName = (typeof AGY_MIRROR_TOOL_NAMES)[number];
-
-export interface AgyDiffPayload {
-	path: string;
-	oldText: string;
-	newText: string;
-}
 
 export interface AgyQuestionAnswer {
 	question: string;
@@ -334,9 +328,9 @@ export function getMirrorToolRenderers(toolName: AgyMirrorToolName): ToolRendere
 			if (details.diffs && details.diffs.length > 0) {
 				const renderedDiffBlocks: string[] = [];
 				for (const diffItem of details.diffs) {
-					const generated = generateDiffString(diffItem.oldText ?? "", diffItem.newText ?? "");
-					if (generated.diff.trim().length > 0) {
-						renderedDiffBlocks.push(renderDiff(generated.diff, { filePath: diffItem.path }));
+					const diff = editDiffLines(diffItem);
+					if (diff.trim().length > 0) {
+						renderedDiffBlocks.push(renderDiff(diff, { filePath: diffItem.path }));
 					}
 				}
 				if (renderedDiffBlocks.length > 0) {

@@ -22,9 +22,9 @@ import {
 	type AcpToolStatus,
 	isAntigravityUserInputRequest,
 } from "../acp/protocol.ts";
+import { type AgyDiffPayload, editDiff } from "./agy-edit-diff.ts";
 import {
 	AGY_MIRROR_TOOL_NAMES,
-	type AgyDiffPayload,
 	type AgyMirrorToolDetails,
 	type AgyMirrorToolName,
 	type AgyQuestionAnswer,
@@ -581,11 +581,13 @@ function mergeContentItems(
 				});
 			}
 		} else if (item.type === "diff") {
-			diffs.push({
-				path: normalizeMirrorFilePath(item.path) ?? item.path,
-				oldText: boundTailText(item.oldText ?? "", MAX_STORED_DIFF_CHARS),
-				newText: boundTailText(item.newText, MAX_STORED_DIFF_CHARS),
-			});
+			diffs.push(
+				editDiff(
+					normalizeMirrorFilePath(item.path) ?? item.path,
+					boundTailText(item.oldText ?? "", MAX_STORED_DIFF_CHARS),
+					boundTailText(item.newText, MAX_STORED_DIFF_CHARS),
+				),
+			);
 		}
 	}
 	return { blocks, diffs };

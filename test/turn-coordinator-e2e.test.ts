@@ -1906,7 +1906,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 			assert.equal(permissionPromptShown, true);
 			assert.equal(mirrorResult.details?.diffs?.length, 1);
-			assert.equal(mirrorResult.details?.diffs?.[0].newText, "const a = 2;");
+			assert.deepEqual(mirrorResult.details?.diffs, [{ path: "src/app.ts", diff: "-1 const a = 1;\n+1 const a = 2;" }]);
 
 			// 第 2 步：自动续接同一后台 ACP Turn 的剩余正文输出
 			const ctx2 = normalizeContext({

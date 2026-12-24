@@ -1844,9 +1844,7 @@ describe("native swarm tools, update_steps classification, renderers, and bounde
 			interactiveContext(os.tmpdir()),
 		);
 		assert.deepEqual(normalRes.content, [{ type: "text", text: "Normal output" }]);
-		assert.deepEqual(normalRes.details.diffs, [
-			{ path: "small.ts", oldText: "const a = 1;", newText: "const a = 2;" },
-		]);
+		assert.deepEqual(normalRes.details.diffs, [{ path: "small.ts", diff: "-1 const a = 1;\n+1 const a = 2;" }]);
 
 		// 2. Runaway text block (> 128 KiB) keeps tail + marker without splitting emoji surrogate pair.
 		const textLimit = 128 * 1024;
@@ -1905,7 +1903,7 @@ describe("native swarm tools, update_steps classification, renderers, and bounde
 			kind: "edit",
 			title: "Edit giant.txt",
 			status: "completed",
-			content: [{ type: "diff", path: "giant.txt", oldText: hugeDiff, newText: hugeDiff }],
+			content: [{ type: "diff", path: "giant.txt", oldText: "", newText: hugeDiff }],
 		});
 		const hugeDiffRes = await broker.executeMirrorCall(
 			"tc-huge-diff",
@@ -1914,12 +1912,9 @@ describe("native swarm tools, update_steps classification, renderers, and bounde
 			interactiveContext(os.tmpdir()),
 		);
 		const diff = hugeDiffRes.details.diffs?.[0];
-		assert.ok(diff);
-		assert.ok(diff.oldText.startsWith("[Earlier output truncated]\n\n"));
-		assert.ok(diff.oldText.endsWith("DIFF_TAIL"));
-		assert.ok(diff.oldText.length <= diffLimit + "[Earlier output truncated]\n\n".length);
-		assert.ok(diff.newText.startsWith("[Earlier output truncated]\n\n"));
-		assert.ok(diff.newText.endsWith("DIFF_TAIL"));
-		assert.ok(diff.newText.length <= diffLimit + "[Earlier output truncated]\n\n".length);
+		assert.ok(diff && "diff" in diff);
+		assert.ok(diff.diff.startsWith("+1 [Earlier output truncated]\n+2 \n+3 ddd"));
+		assert.ok(diff.diff.endsWith("DIFF_TAIL"));
+		assert.ok(diff.diff.length <= diffLimit + "+1 [Earlier output truncated]\n+2 \n+3 ".length);
 	});
 });
