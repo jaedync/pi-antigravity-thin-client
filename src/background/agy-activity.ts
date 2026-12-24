@@ -13,10 +13,31 @@
  * Reading these files sends nothing to agy or Google.
  */
 
+/** The tool arguments that this module reads. An argument that is not here is not kept ({@link forActivity}). */
+const READ_ARGUMENTS = [
+	"AbsolutePath",
+	"Action",
+	"CommandLine",
+	"CronExpression",
+	"DurationSeconds",
+	"IsDaemon",
+	"Model",
+	"Path",
+	"Prompt",
+	"Query",
+	"Role",
+	"TargetFile",
+	"TaskId",
+	"TimerCondition",
+	"toolSummary",
+	"TypeName",
+] as const;
+const READ_ARGUMENT_NAMES: ReadonlySet<string> = new Set(READ_ARGUMENTS);
+
 export interface TranscriptToolCall {
 	name: string;
 	/** agy stores each argument as a JSON-encoded string; decoded where possible. */
-	args: Record<string, string>;
+	args: Partial<Record<(typeof READ_ARGUMENTS)[number], string>>;
 }
 
 export interface TranscriptStep {
@@ -187,29 +208,9 @@ export function parseTranscriptLine(line: string): TranscriptStep | undefined {
 	};
 }
 
-/** The tool arguments that this module reads. An argument that is not here is not kept. */
-const READ_ARGUMENTS: ReadonlySet<string> = new Set([
-	"AbsolutePath",
-	"Action",
-	"CommandLine",
-	"CronExpression",
-	"DurationSeconds",
-	"IsDaemon",
-	"Model",
-	"Path",
-	"Prompt",
-	"Query",
-	"Role",
-	"TargetFile",
-	"TaskId",
-	"TimerCondition",
-	"toolSummary",
-	"TypeName",
-]);
-
 /** The answers of `manage_task` that end a task: the patterns below read them. */
 const MANAGE_TASK_ANSWER_PATTERN =
-	/^\s*(?:Task "|Task:|No background tasks|You have \d+ background task)|cannot kill task "/im;
+	/^[ \t]*(?:Task "|Task:|No background tasks|You have \d+ background task)|cannot kill task "/im;
 
 function isContentRead(step: TranscriptStep): boolean {
 	if (step.type === "PLANNER_RESPONSE" || step.type === "SYSTEM_MESSAGE") return true;
@@ -227,7 +228,7 @@ export function forActivity(step: TranscriptStep): TranscriptStep {
 		content: isContentRead(step) ? step.content : "",
 		toolCalls: step.toolCalls.map(({ name, args }) => ({
 			name,
-			args: Object.fromEntries(Object.entries(args).filter(([key]) => READ_ARGUMENTS.has(key))),
+			args: Object.fromEntries(Object.entries(args).filter(([key]) => READ_ARGUMENT_NAMES.has(key))),
 		})),
 	};
 }
@@ -1336,7 +1337,7 @@ export function deriveSwarmMemberStatus(
 function spawnArguments(
 	record: SubagentRecord,
 	parentSteps: readonly TranscriptStep[],
-): Record<string, string> | undefined {
+): TranscriptToolCall["args"] | undefined {
 	const spawnStep = record.spawnStepIndex;
 	if (spawnStep === undefined) return undefined;
 	const planner = [...parentSteps]
