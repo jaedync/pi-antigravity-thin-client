@@ -187,6 +187,51 @@ export function parseTranscriptLine(line: string): TranscriptStep | undefined {
 	};
 }
 
+/** The tool arguments that this module reads. An argument that is not here is not kept. */
+const READ_ARGUMENTS: ReadonlySet<string> = new Set([
+	"AbsolutePath",
+	"Action",
+	"CommandLine",
+	"CronExpression",
+	"DurationSeconds",
+	"IsDaemon",
+	"Model",
+	"Path",
+	"Prompt",
+	"Query",
+	"Role",
+	"TargetFile",
+	"TaskId",
+	"TimerCondition",
+	"toolSummary",
+	"TypeName",
+]);
+
+/** The answers of `manage_task` that end a task: the patterns below read them. */
+const MANAGE_TASK_ANSWER_PATTERN =
+	/^\s*(?:Task "|Task:|No background tasks|You have \d+ background task)|cannot kill task "/im;
+
+function isContentRead(step: TranscriptStep): boolean {
+	if (step.type === "PLANNER_RESPONSE" || step.type === "SYSTEM_MESSAGE") return true;
+	if (step.type === "USER_INPUT") return false;
+	return step.status === "RUNNING" || (step.type === "GENERIC" && MANAGE_TASK_ANSWER_PATTERN.test(step.content));
+}
+
+/**
+ * The part of a step that this module reads. The watcher keeps every step of a conversation and of its
+ * subagents, and most of their text is tool output and file text that nothing here looks at.
+ */
+export function forActivity(step: TranscriptStep): TranscriptStep {
+	return {
+		...step,
+		content: isContentRead(step) ? step.content : "",
+		toolCalls: step.toolCalls.map(({ name, args }) => ({
+			name,
+			args: Object.fromEntries(Object.entries(args).filter(([key]) => READ_ARGUMENTS.has(key))),
+		})),
+	};
+}
+
 /** Last path segment of a task id such as `<conversation>/task-12`. */
 function shortTaskId(fullId: string): string | undefined {
 	const match = /(task-\d+)$/.exec(fullId.trim());

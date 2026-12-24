@@ -8,6 +8,7 @@ import {
 	deriveAgyActivity,
 	deriveSubagentStatus,
 	deriveSwarmMemberStatus,
+	forActivity,
 	lastLogLine,
 	parseSubagentRecord,
 	parseSwarmMembersFile,
@@ -26,6 +27,8 @@ import type { TurnBlockingWorkSummary } from "./turn-wait-status.ts";
 /** How long a finished task stays in the snapshot so the widget can show its result. */
 const FINISHED_TASK_LINGER_MS = 8_000;
 const LOG_TAIL_BYTES = 4_096;
+/** A transcript can have 50 MB: it is read in blocks, so that its text is never in memory as a whole. */
+const TRANSCRIPT_BLOCK_BYTES = 1024 * 1024;
 const MAX_SWARM_MEMBERS_BYTES = 1024 * 1024;
 const DEFAULT_POLL_MS = 1_000;
 /** How long to wait for `transcript_full.jsonl` when a newly finished turn was truncated in `transcript.jsonl`. */
@@ -113,32 +116,34 @@ class TranscriptReader {
 			if (changed) this._version++;
 			return changed;
 		}
-		const length = size - this.offset;
-		const buffer = Buffer.alloc(length);
+		const buffer = Buffer.alloc(Math.min(size - this.offset, TRANSCRIPT_BLOCK_BYTES));
 		const fd = fs.openSync(file, "r");
-		let bytesRead = 0;
 		try {
-			bytesRead = fs.readSync(fd, buffer, 0, length, this.offset);
+			while (this.offset < size) {
+				const bytesRead = fs.readSync(fd, buffer, 0, Math.min(size - this.offset, buffer.length), this.offset);
+				if (bytesRead <= 0) break;
+				this.offset += bytesRead;
+				if (this.addSteps(this.decoder.write(buffer.subarray(0, bytesRead)))) changed = true;
+			}
 		} finally {
 			fs.closeSync(fd);
 		}
-		if (bytesRead <= 0) {
-			if (changed) this._version++;
-			return changed;
-		}
-		this.offset += bytesRead;
-		const chunk = this.partialLine + this.decoder.write(buffer.subarray(0, bytesRead));
-		const lines = chunk.split("\n");
-		this.partialLine = lines.pop() ?? "";
-		for (const line of lines) {
-			const step = parseTranscriptLine(line);
-			if (step) {
-				this.steps.set(step.index, step);
-				changed = true;
-			}
-		}
 		if (changed) this._version++;
 		return changed;
+	}
+
+	/** Adds the steps of the lines that `text` ends; returns true when there was one. */
+	private addSteps(text: string): boolean {
+		const lines = (this.partialLine + text).split("\n");
+		this.partialLine = lines.pop() ?? "";
+		let added = false;
+		for (const line of lines) {
+			const step = parseTranscriptLine(line);
+			if (!step) continue;
+			this.steps.set(step.index, forActivity(step));
+			added = true;
+		}
+		return added;
 	}
 }
 
