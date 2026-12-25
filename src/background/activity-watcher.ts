@@ -33,7 +33,6 @@ const MAX_SWARM_MEMBERS_BYTES = 1024 * 1024;
 const DEFAULT_POLL_MS = 1_000;
 /** How long to wait for `transcript_full.jsonl` when a newly finished turn was truncated in `transcript.jsonl`. */
 const TRUNCATED_FULL_WAIT_MS = 2_000;
-const TRUNCATED_FULL_WAIT_POLLS = 2;
 
 /**
  * Reads a conversation's growing transcript incrementally; tolerates a partial last
@@ -259,6 +258,8 @@ export interface ActivityWatcherOptions {
 	isAlive: () => boolean;
 	/** True while a Pi turn owns an active ACP `session/prompt` for this conversation. */
 	isTurnActive?: () => boolean;
+	/** Step index immediately before the currently active Pi turn began, when known. */
+	getActiveTurnStartStep?: () => number | undefined;
 	onSnapshot: (snapshot: ActivitySnapshot) => void;
 	/** Called once per finished or interrupted autonomous turn. */
 	onTurnFinished: (turn: AutonomousTurn) => void;
@@ -318,7 +319,7 @@ export class AgyActivityWatcher {
 	private readonly childReaders = new Map<string, TranscriptReader>();
 	private readonly childMessages = new Map<string, Map<string, TaskMessage>>();
 	private readonly emittedTurns = new Set<number>();
-	private readonly truncatedTurnWait = new Map<number, { firstSeenAtMs: number; polls: number }>();
+	private readonly truncatedTurnWait = new Map<number, number>();
 	private baselineStep: number | undefined;
 	/** The newest step from when Pi's last turn ended. */
 	private overStep: number;
@@ -609,14 +610,13 @@ export class AgyActivityWatcher {
 			this.truncatedTurnWait.delete(turn.startStep);
 			return false;
 		}
-		const existing = this.truncatedTurnWait.get(turn.startStep);
-		if (!existing) {
-			this.truncatedTurnWait.set(turn.startStep, { firstSeenAtMs: now, polls: 1 });
+		const firstSeenAtMs = this.truncatedTurnWait.get(turn.startStep);
+		if (firstSeenAtMs === undefined) {
+			this.truncatedTurnWait.set(turn.startStep, now);
 			return true;
 		}
-		existing.polls++;
-		const waitedMs = Math.max(0, now - existing.firstSeenAtMs);
-		if (waitedMs >= TRUNCATED_FULL_WAIT_MS || existing.polls > TRUNCATED_FULL_WAIT_POLLS) {
+		const waitedMs = Math.max(0, now - firstSeenAtMs);
+		if (waitedMs >= TRUNCATED_FULL_WAIT_MS) {
 			this.truncatedTurnWait.delete(turn.startStep);
 			return false;
 		}
@@ -819,10 +819,16 @@ export class AgyActivityWatcher {
 		const now = this.options.now?.() ?? Date.now();
 		const baseline = this.baselineStep ?? -1;
 		const turnActive = this.options.isTurnActive?.() ?? false;
+		const activeTurnStartStep = turnActive ? this.options.getActiveTurnStartStep?.() : undefined;
 		for (const turn of activity.turns) {
 			if (turn.state === "running" || turn.startStep <= baseline) continue;
 			if (this.emittedTurns.has(turn.startStep)) continue;
-			if (turnActive || this.options.alreadyRecorded?.(turn.startStep)) {
+			if (turn.startStep <= this.overStep || this.options.alreadyRecorded?.(turn.startStep)) {
+				this.emittedTurns.add(turn.startStep);
+				this.truncatedTurnWait.delete(turn.startStep);
+				continue;
+			}
+			if (turnActive && (activeTurnStartStep === undefined || turn.startStep > activeTurnStartStep)) {
 				this.emittedTurns.add(turn.startStep);
 				this.truncatedTurnWait.delete(turn.startStep);
 				continue;

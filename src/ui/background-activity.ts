@@ -603,7 +603,12 @@ export class BackgroundActivityView {
 
 	show(ctx: ExtensionContext | undefined, snapshot: ActivityDisplay): void {
 		this.latest = snapshot;
-		if (!ctx?.hasUI) return;
+		if (!ctx?.hasUI) {
+			if (this.shownIn || this.component) {
+				this.clear();
+			}
+			return;
+		}
 		const now = Date.now();
 		const subagents = snapshot.subagents ?? [];
 		const swarmMembers = snapshot.swarmMembers ?? [];
@@ -623,16 +628,20 @@ export class BackgroundActivityView {
 		const badge = working ? "agy ⚙ on its own" : `agy ⏳ ${running}`;
 		const nextStatus = running > 0 || working ? badge : undefined;
 		const nextDisplayKey = displaySnapshotKey(snapshot, now);
-		if (this.component && this.shownIn === ctx) {
+		if (this.shownIn === ctx) {
 			if (nextStatus !== this.lastStatus) {
 				this.lastStatus = nextStatus;
 				ctx.ui.setStatus(STATUS_KEY, nextStatus);
 			}
-			if (nextDisplayKey !== this.lastDisplayKey) {
-				this.lastDisplayKey = nextDisplayKey;
-				this.component.update(snapshot);
+			if (this.component) {
+				if (nextDisplayKey !== this.lastDisplayKey) {
+					this.lastDisplayKey = nextDisplayKey;
+					this.component.update(snapshot);
+				} else {
+					this.component.syncSnapshot(snapshot, now);
+				}
 			} else {
-				this.component.syncSnapshot(snapshot, now);
+				this.lastDisplayKey = nextDisplayKey;
 			}
 			return;
 		}

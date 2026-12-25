@@ -409,6 +409,9 @@ interface ManagedSessionLedger {
 	appliedModelValue?: string;
 	appliedThoughtLevel?: string;
 	appliedExecMode?: string;
+	/** Monotonic sequence and serial chain for execution-mode updates on this ledger. */
+	execModeSeq: number;
+	execModeSyncChain: Promise<void>;
 	/** 最近一次在此会话上执行请求的 Pi 模型 ID（防止切换模型后旧会话迟到 usage_update 污染新模型窗口） */
 	lastSelectedModelId?: string;
 	/** 本次随 SQLite 多步预注入一起写入、尚未在下一条 `session/prompt` 的 `onPayload` 中通告的分片列表 */
@@ -721,6 +724,34 @@ export class TurnCoordinator {
 		if (updatedModes.size > 0) {
 			ledger.availableModeIds = updatedModes;
 		}
+		const modelOpt = findConfigOption(configOptions, "model");
+		if (modelOpt?.currentValue !== undefined) {
+			ledger.appliedModelValue = modelOpt.currentValue;
+		}
+		const thoughtOpt = findConfigOption(configOptions, "thought_level");
+		if (thoughtOpt?.currentValue !== undefined) {
+			ledger.appliedThoughtLevel = thoughtOpt.currentValue;
+		}
+		const modeOpt = findConfigOption(configOptions, "mode");
+		if (modeOpt?.currentValue !== undefined) {
+			ledger.appliedExecMode = modeOpt.currentValue;
+		}
+	}
+
+	private enqueueExecutionModeUpdate(
+		ledger: ManagedSessionLedger,
+		run: (seq: number) => Promise<void>,
+	): Promise<void> {
+		const seq = ++ledger.execModeSeq;
+		const task = ledger.execModeSyncChain.then(
+			() => run(seq),
+			() => run(seq),
+		);
+		ledger.execModeSyncChain = task.then(
+			() => undefined,
+			() => undefined,
+		);
+		return task;
 	}
 
 	private resolveEffectiveExecutionMode(
@@ -1062,6 +1093,14 @@ export class TurnCoordinator {
 		return Boolean(this.ledgersByAgyId.get(agySessionId)?.activePump);
 	}
 
+	/** Step index immediately before the currently active Pi turn began on this conversation. */
+	getActiveAgyTurnStartStep(agySessionId: string): number | undefined {
+		const ledger = this.ledgersByAgyId.get(agySessionId);
+		if (!ledger?.activePump) return undefined;
+		const startStep = ledger.activePump.turnStartStepIdx;
+		return startStep >= 0 ? startStep : undefined;
+	}
+
 	/** Highest SQLite step index observed when the latest Pi-owned turn ended on this conversation. */
 	getLastAgyTurnEndStep(agySessionId: string): number | undefined {
 		return this.ledgersByAgyId.get(agySessionId)?.lastTurnEndStepIdx;
@@ -1094,28 +1133,33 @@ export class TurnCoordinator {
 	async applyExecutionModeLive(mode: string): Promise<void> {
 		const ledger = this.ledgers.get(this.resolveCurrentPiSessionKey());
 		if (!ledger || !ledger.conn.isAlive || ledger.toolMode === "pi-tools") return;
-		const effectiveMode = this.resolveEffectiveExecutionMode(ledger, mode);
-		const modeConfigId = findConfigOption(ledger.configOptions, "mode")?.id ?? "mode";
-		try {
-			const res = await ledger.conn.request<AcpSetConfigOptionResult>(
-				"session/set_config_option",
-				{
-					sessionId: ledger.agySessionId,
-					configId: modeConfigId,
-					value: effectiveMode,
-				},
-				{ timeoutMs: 8_000 },
-			);
-			if (res.configOptions) {
-				this.applyUpdatedConfigOptions(ledger, res.configOptions);
+		await this.enqueueExecutionModeUpdate(ledger, async (seq) => {
+			if (!ledger.conn.isAlive || ledger.toolMode === "pi-tools") return;
+			if (ledger.execModeSeq !== seq) return;
+			const effectiveMode = this.resolveEffectiveExecutionMode(ledger, mode);
+			const modeConfigId = findConfigOption(ledger.configOptions, "mode")?.id ?? "mode";
+			try {
+				const res = await ledger.conn.request<AcpSetConfigOptionResult>(
+					"session/set_config_option",
+					{
+						sessionId: ledger.agySessionId,
+						configId: modeConfigId,
+						value: effectiveMode,
+					},
+					{ timeoutMs: 8_000 },
+				);
+				if (ledger.execModeSeq !== seq) return;
+				if (res.configOptions) {
+					this.applyUpdatedConfigOptions(ledger, res.configOptions);
+				}
+				ledger.appliedExecMode = effectiveMode;
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				this.notifyWarning(
+					`Antigravity: failed to set execution mode to "${effectiveMode}" (${detail}).`,
+				);
 			}
-			ledger.appliedExecMode = effectiveMode;
-		} catch (error) {
-			const detail = error instanceof Error ? error.message : String(error);
-			this.notifyWarning(
-				`Antigravity: failed to set execution mode to "${effectiveMode}" (${detail}).`,
-			);
-		}
+		});
 	}
 
 	/** 当发生 `/compact`、`/new` 或切换会话时清理旧后端会话绑定 */
@@ -3629,6 +3673,8 @@ export class TurnCoordinator {
 				appliedModelValue: initialModelValue,
 				appliedThoughtLevel: initialThoughtLevel,
 				appliedExecMode: initialExecMode,
+				execModeSeq: 0,
+				execModeSyncChain: Promise.resolve(),
 				availableModels: sessionInfo.models?.availableModels ?? [],
 				availableModeIds: collectAvailableModeIds(
 					sessionInfo.modes?.availableModes,
@@ -3744,11 +3790,14 @@ export class TurnCoordinator {
 		}
 
 		if (ledger.toolMode !== "pi-tools" && this.currentConfig.agyExecutionMode !== undefined) {
-			const effectiveMode = this.resolveEffectiveExecutionMode(
-				ledger,
-				this.currentConfig.agyExecutionMode,
-			);
-			if (ledger.appliedExecMode !== effectiveMode) {
+			await this.enqueueExecutionModeUpdate(ledger, async (seq) => {
+				if (options?.signal?.aborted) return;
+				if (!ledger.conn.isAlive || ledger.toolMode === "pi-tools") return;
+				if (ledger.execModeSeq !== seq) return;
+				const desiredMode = this.currentConfig.agyExecutionMode;
+				if (desiredMode === undefined) return;
+				const effectiveMode = this.resolveEffectiveExecutionMode(ledger, desiredMode);
+				if (ledger.appliedExecMode === effectiveMode) return;
 				const modeConfigId = findConfigOption(ledger.configOptions, "mode")?.id ?? "mode";
 				try {
 					const res = await ledger.conn.request<AcpSetConfigOptionResult>(
@@ -3760,6 +3809,7 @@ export class TurnCoordinator {
 						},
 						{ timeoutMs: 8_000, signal: options?.signal },
 					);
+					if (ledger.execModeSeq !== seq) return;
 					if (res.configOptions) {
 						this.applyUpdatedConfigOptions(ledger, res.configOptions);
 					}
@@ -3772,7 +3822,7 @@ export class TurnCoordinator {
 						);
 					}
 				}
-			}
+			});
 		}
 	}
 

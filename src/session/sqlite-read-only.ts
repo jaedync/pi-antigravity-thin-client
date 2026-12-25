@@ -71,10 +71,19 @@ export function openSqliteReadOnly(
 	dbPath: string,
 	busyTimeoutMs = 1_500,
 ): NodeDatabaseSync {
-	const target = isWalDatabaseWithoutWalFile(dbPath)
-		? toImmutableReadOnlySqliteUri(dbPath)
-		: dbPath;
-	const db = new sqlite.DatabaseSync(target, { readOnly: true });
+	const useImmutable = isWalDatabaseWithoutWalFile(dbPath);
+	const target = useImmutable ? toImmutableReadOnlySqliteUri(dbPath) : dbPath;
+	let db = new sqlite.DatabaseSync(target, { readOnly: true });
+	// Re-check -wal after immutable open to prevent a TOCTOU where a writer creates -wal
+	// between isWalDatabaseWithoutWalFile() and DatabaseSync() and leaves immutable=1 blind to WAL rows.
+	if (useImmutable && fs.existsSync(`${dbPath}-wal`)) {
+		try {
+			db.close();
+		} catch {
+			// Ignore close error on superseded immutable handle.
+		}
+		db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+	}
 	try {
 		db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`);
 	} catch {

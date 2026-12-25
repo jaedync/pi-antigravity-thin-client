@@ -1024,7 +1024,7 @@ export class AgyTurnMirrorBroker {
 	private readonly pendingQuestionAnswers = new Map<string, AgyQuestionAnswer[][]>();
 	private readonly pendingQuestionAnswersByCallId = new Map<
 		string,
-		{ agySessionId?: string; questions: AgyQuestionAnswer[] }
+		{ agySessionId?: string; questions: AgyQuestionAnswer[]; createdAtMs: number }
 	>();
 	private fallbackUiContext?: ExtensionContext;
 	private uiDialogMutex: Promise<void> = Promise.resolve();
@@ -1081,7 +1081,23 @@ export class AgyTurnMirrorBroker {
 		questions: AgyQuestionAnswer[],
 	): void {
 		if (questions.length === 0) return;
+		const now = Date.now();
+		let resolvedSessionId = sessionId;
+		if (!resolvedSessionId) {
+			const activeSessions = new Set<string>();
+			for (const state of this.calls.values()) {
+				if (!state.completed) activeSessions.add(state.agySessionId);
+			}
+			if (activeSessions.size === 1) {
+				resolvedSessionId = activeSessions.values().next().value;
+			}
+		}
 		if (toolCallId) {
+			for (const [id, entry] of this.pendingQuestionAnswersByCallId.entries()) {
+				if (entry.agySessionId === undefined && now - entry.createdAtMs > 5 * 60_000) {
+					this.pendingQuestionAnswersByCallId.delete(id);
+				}
+			}
 			if (this.pendingQuestionAnswersByCallId.size >= MAX_PENDING_QUESTION_RECORDS * 4) {
 				const oldestKey = this.pendingQuestionAnswersByCallId.keys().next().value;
 				if (oldestKey !== undefined) {
@@ -1089,18 +1105,19 @@ export class AgyTurnMirrorBroker {
 				}
 			}
 			this.pendingQuestionAnswersByCallId.set(toolCallId, {
-				agySessionId: sessionId,
+				agySessionId: resolvedSessionId,
 				questions,
+				createdAtMs: now,
 			});
 			return;
 		}
-		if (!sessionId) return;
-		const queue = this.pendingQuestionAnswers.get(sessionId) ?? [];
+		if (!resolvedSessionId) return;
+		const queue = this.pendingQuestionAnswers.get(resolvedSessionId) ?? [];
 		if (queue.length >= MAX_PENDING_QUESTION_RECORDS) {
 			queue.shift();
 		}
 		queue.push(questions);
-		this.pendingQuestionAnswers.set(sessionId, queue);
+		this.pendingQuestionAnswers.set(resolvedSessionId, queue);
 	}
 
 	private takePendingQuestions(
@@ -1125,8 +1142,20 @@ export class AgyTurnMirrorBroker {
 
 	private clearPendingQuestionsForSession(agySessionId: string): void {
 		this.pendingQuestionAnswers.delete(agySessionId);
+		const now = Date.now();
+		let hasOtherActiveSession = false;
+		for (const state of this.calls.values()) {
+			if (state.agySessionId !== agySessionId && !state.completed) {
+				hasOtherActiveSession = true;
+				break;
+			}
+		}
 		for (const [callId, entry] of this.pendingQuestionAnswersByCallId.entries()) {
-			if (entry.agySessionId === agySessionId) {
+			if (
+				entry.agySessionId === agySessionId ||
+				(entry.agySessionId === undefined &&
+					(!hasOtherActiveSession || now - entry.createdAtMs > 5 * 60_000))
+			) {
 				this.pendingQuestionAnswersByCallId.delete(callId);
 			}
 		}
@@ -1458,11 +1487,16 @@ export class AgyTurnMirrorBroker {
 
 			const selectedLabel = await uiCtx.ui.select(promptTitle, labels, { signal });
 			if (!selectedLabel) {
-				if (isUserInput && callState) {
-					callState.questions = [makeQuestionAnswer(promptTitle, [], "cancelled")];
-					callState.questionsFinalized = true;
-					if (callState.onUpdate && !callState.completed) {
-						callState.onUpdate(this.buildToolResult(callState));
+				if (isUserInput) {
+					const recorded = [makeQuestionAnswer(promptTitle, [], "cancelled")];
+					if (callState) {
+						callState.questions = recorded;
+						callState.questionsFinalized = true;
+						if (callState.onUpdate && !callState.completed) {
+							callState.onUpdate(this.buildToolResult(callState));
+						}
+					} else if (callId || params.sessionId) {
+						this.enqueuePendingQuestions(params.sessionId, callId, recorded);
 					}
 				}
 				return { outcome: { outcome: "cancelled" } };
@@ -1470,11 +1504,16 @@ export class AgyTurnMirrorBroker {
 
 			const chosen = optionByLabel.get(selectedLabel);
 			if (!chosen) return { outcome: { outcome: "cancelled" } };
-			if (isUserInput && callState) {
-				callState.questions = [makeQuestionAnswer(promptTitle, [selectedLabel], "answered")];
-				callState.questionsFinalized = true;
-				if (callState.onUpdate && !callState.completed) {
-					callState.onUpdate(this.buildToolResult(callState));
+			if (isUserInput) {
+				const recorded = [makeQuestionAnswer(promptTitle, [selectedLabel], "answered")];
+				if (callState) {
+					callState.questions = recorded;
+					callState.questionsFinalized = true;
+					if (callState.onUpdate && !callState.completed) {
+						callState.onUpdate(this.buildToolResult(callState));
+					}
+				} else if (callId || params.sessionId) {
+					this.enqueuePendingQuestions(params.sessionId, callId, recorded);
 				}
 			}
 			return {
