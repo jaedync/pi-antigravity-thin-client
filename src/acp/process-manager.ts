@@ -523,6 +523,7 @@ export class AcpClientConnection {
 	private closed = false;
 	private disposing = false;
 	private closeTimedOut = false;
+	private processGroupSignaled = false;
 	private disposePromise?: Promise<void>;
 	private initPromise?: Promise<AcpInitializeResult>;
 	private initResult?: AcpInitializeResult;
@@ -614,7 +615,7 @@ export class AcpClientConnection {
 		});
 		this.proc.on("close", (code, signal) => {
 			this.closed = true;
-			signalPosixProcessGroup(this.proc.pid, "SIGTERM");
+			this.signalPosixProcessGroupOnce("SIGTERM");
 			liveManagedConnections.delete(this);
 			const tail = this.stderrTail.length > 0 ? `: ${this.stderrTail.slice(-3).join(" | ")}` : "";
 			this.failAllPending(
@@ -622,6 +623,12 @@ export class AcpClientConnection {
 			);
 			this.onCloseCallback?.(this);
 		});
+	}
+
+	private signalPosixProcessGroupOnce(sig: NodeJS.Signals): void {
+		if (this.processGroupSignaled) return;
+		this.processGroupSignaled = true;
+		signalPosixProcessGroup(this.proc.pid, sig);
 	}
 
 	get pid(): number | undefined {
@@ -647,9 +654,8 @@ export class AcpClientConnection {
 
 	/** Synchronous best-effort teardown invoked from Node's process exit hook. */
 	terminateSyncOnProcessExit(): void {
-		const pid = this.proc.pid;
 		if (process.platform !== "win32") {
-			signalPosixProcessGroup(pid, "SIGTERM");
+			this.signalPosixProcessGroupOnce("SIGTERM");
 		}
 		if (this.proc.exitCode === null && !this.proc.killed) {
 			try {
@@ -868,9 +874,9 @@ export class AcpClientConnection {
 			}
 		}
 
-		// Always signal the POSIX process group even after a fast front-launcher exit so detached
-		// worker children cannot survive as orphans.
-		signalPosixProcessGroup(this.proc.pid, "SIGTERM");
+		// Always signal the POSIX process group once even after a fast front-launcher exit so detached
+		// worker children cannot survive as orphans, without re-signaling an already-reaped PGID later.
+		this.signalPosixProcessGroupOnce("SIGTERM");
 		liveManagedConnections.delete(this);
 		this.closed = true;
 		this.orphanedSessionOpenRpcs.clear();
@@ -1124,9 +1130,11 @@ export function resolveProcessProfileForConfig(
 /** 管理不同 Profile 的常驻 `agy acp` 进程池与统一释放 */
 export class AcpProcessManager {
 	private readonly pool = new Map<string, AcpClientConnection>();
-	private readonly initializing = new Map<string, Promise<AcpClientConnection>>();
+	private readonly initializing = new Map<
+		string,
+		{ promise: Promise<AcpClientConnection>; waiters: number }
+	>();
 	private readonly initializingConns = new Set<AcpClientConnection>();
-	private readonly initializingWaiters = new Map<string, number>();
 	/** Fork: when `acquire` last handed out each pooled process (src/session/idle-release.ts). */
 	private readonly lastAcquiredAtMs = new WeakMap<AcpClientConnection, number>();
 	private readonly sessionCloseTimeoutMs?: number;
@@ -1217,24 +1225,15 @@ export class AcpProcessManager {
 			return existing;
 		}
 
-		this.initializingWaiters.set(key, (this.initializingWaiters.get(key) ?? 0) + 1);
-		let waiterActive = true;
-		const releaseWaiter = () => {
-			if (!waiterActive) return;
-			waiterActive = false;
-			const remaining = (this.initializingWaiters.get(key) ?? 1) - 1;
-			if (remaining <= 0) {
-				this.initializingWaiters.delete(key);
-			} else {
-				this.initializingWaiters.set(key, remaining);
-			}
-		};
-		signal?.addEventListener("abort", releaseWaiter, { once: true });
-
-		let initTask = this.initializing.get(key);
-		if (!initTask) {
+		let initEntry = this.initializing.get(key);
+		if (!initEntry) {
 			const epochAtStart = this.disposeEpoch;
-			initTask = (async () => {
+			const createdEntry: { promise: Promise<AcpClientConnection>; waiters: number } = {
+				promise: Promise.reject(new Error("uninitialized")),
+				waiters: 0,
+			};
+			createdEntry.promise.catch(() => {});
+			createdEntry.promise = (async () => {
 				const binary = this.resolveBinary(config);
 				const conn = new AcpClientConnection(binary, profile, this.sharedHandlers, process.env, {
 					sessionCloseTimeoutMs: this.sessionCloseTimeoutMs,
@@ -1247,10 +1246,7 @@ export class AcpProcessManager {
 				this.initializingConns.add(conn);
 				try {
 					await conn.ensureInitialized();
-					if (
-						this.disposeEpoch !== epochAtStart ||
-						(this.initializingWaiters.get(key) ?? 0) <= 0
-					) {
+					if (this.disposeEpoch !== epochAtStart || createdEntry.waiters <= 0) {
 						await conn.dispose();
 						throw new Error("Antigravity ACP process pool is closed");
 					}
@@ -1263,16 +1259,28 @@ export class AcpProcessManager {
 					throw error;
 				} finally {
 					this.initializingConns.delete(conn);
-					if (this.initializing.get(key) === initTask) {
+					if (this.initializing.get(key) === createdEntry) {
 						this.initializing.delete(key);
 					}
 				}
 			})();
-			this.initializing.set(key, initTask);
+			createdEntry.promise.catch(() => {});
+			this.initializing.set(key, createdEntry);
+			initEntry = createdEntry;
 		}
 
+		const boundEntry = initEntry;
+		boundEntry.waiters++;
+		let waiterActive = true;
+		const releaseWaiter = () => {
+			if (!waiterActive) return;
+			waiterActive = false;
+			boundEntry.waiters = Math.max(0, boundEntry.waiters - 1);
+		};
+		signal?.addEventListener("abort", releaseWaiter, { once: true });
+
 		try {
-			return await racePromiseWithSignal(initTask, signal);
+			return await racePromiseWithSignal(boundEntry.promise, signal);
 		} finally {
 			signal?.removeEventListener("abort", releaseWaiter);
 			releaseWaiter();
@@ -1317,7 +1325,6 @@ export class AcpProcessManager {
 		this.pool.clear();
 		this.initializing.clear();
 		this.initializingConns.clear();
-		this.initializingWaiters.clear();
 		await Promise.allSettled(Array.from(connections, (conn) => conn.dispose()));
 	}
 }

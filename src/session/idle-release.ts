@@ -26,6 +26,7 @@ interface PendingWorkCacheEntry {
 	result: boolean;
 	validUntilMs: number;
 	childIds: string[];
+	subagentFiles: string[];
 }
 
 const pendingWorkCache = new Map<string, PendingWorkCacheEntry>();
@@ -44,15 +45,23 @@ function statToken(targetPath: string): string {
 	}
 }
 
-function computeSystemDirSignature(systemDir: string, childIds: readonly string[]): string {
+function computeSystemDirSignature(
+	systemDir: string,
+	childIds: readonly string[],
+	subagentFiles: readonly string[],
+): string {
+	const subagentsDir = path.join(systemDir, "subagents");
 	const parts = [
 		statToken(path.join(systemDir, "logs")),
 		statToken(path.join(systemDir, "logs", "transcript.jsonl")),
 		statToken(path.join(systemDir, "logs", "transcript_full.jsonl")),
 		statToken(path.join(systemDir, "messages")),
-		statToken(path.join(systemDir, "subagents")),
+		statToken(subagentsDir),
 		statToken(path.join(systemDir, "swarm", "members.json")),
 	];
+	for (const name of subagentFiles) {
+		parts.push(name, statToken(path.join(subagentsDir, name)));
+	}
 	const brainDir = path.dirname(path.dirname(systemDir));
 	for (const childId of childIds) {
 		const childSys = path.join(brainDir, childId, ".system_generated");
@@ -166,7 +175,11 @@ export function agyHasPendingWork(
 
 		const cached = pendingWorkCache.get(cacheKey);
 		if (cached && nowMs < cached.validUntilMs) {
-			const currentSig = computeSystemDirSignature(systemDir, cached.childIds);
+			const currentSig = computeSystemDirSignature(
+				systemDir,
+				cached.childIds,
+				cached.subagentFiles,
+			);
 			if (currentSig === cached.signature) {
 				// Refresh LRU order.
 				pendingWorkCache.delete(cacheKey);
@@ -190,7 +203,11 @@ export function agyHasPendingWork(
 			staleSilentMs,
 			nowMs,
 		});
-		const signature = computeSystemDirSignature(systemDir, inspected.childIds);
+		const signature = computeSystemDirSignature(
+			systemDir,
+			inspected.childIds,
+			inspected.subagentFiles,
+		);
 		if (pendingWorkCache.size >= PENDING_WORK_CACHE_MAX) {
 			const oldestKey = pendingWorkCache.keys().next().value;
 			if (oldestKey !== undefined) {
@@ -202,6 +219,7 @@ export function agyHasPendingWork(
 			result: inspected.pending,
 			validUntilMs: inspected.validUntilMs,
 			childIds: inspected.childIds,
+			subagentFiles: inspected.subagentFiles,
 		});
 		return inspected.pending;
 	} catch {

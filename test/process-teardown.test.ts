@@ -341,4 +341,44 @@ rl.on("line", (line) => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("does not let a pre-disposeAll() waiter abort a new acquire() in the next epoch (H1 regression)", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-epoch-waiters-"));
+		try {
+			const binPath = writeMockAgy(
+				tmpDir,
+				"mock-agy-epoch.mjs",
+				`
+import * as readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+    }, 80);
+  }
+});
+`,
+			);
+			const config: BridgeConfig = {
+				...DEFAULT_BRIDGE_CONFIG,
+				agyBin: binPath,
+				geminiDir: path.join(tmpDir, ".gemini"),
+			};
+			const pm = new AcpProcessManager();
+			const firstAcquire = pm.acquire(config);
+			await new Promise((r) => setTimeout(r, 15));
+			const disposePromise = pm.disposeAll();
+			const secondAcquire = pm.acquire(config);
+
+			await assert.rejects(() => firstAcquire);
+			await disposePromise;
+			const secondConn = await secondAcquire;
+			assert.equal(secondConn.isAlive, true, "second epoch acquire must succeed");
+			await pm.disposeAll();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

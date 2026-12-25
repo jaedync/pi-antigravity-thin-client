@@ -145,16 +145,33 @@ function canonicalizeMessage(msg: UserMessage | AssistantMessage | ToolResultMes
 	};
 }
 
+type FlatArgEntries = ReadonlyArray<readonly [string, string | number | boolean | null | undefined]>;
+
+type AssistantPartSnapshot =
+	| { readonly type: "text"; readonly text: string }
+	| { readonly type: "thinking"; readonly thinking: string }
+	| {
+			readonly type: "toolCall";
+			readonly id: string;
+			readonly name: string;
+			readonly flatArgs: FlatArgEntries;
+	  };
+
+type MessageValueSnapshot =
+	| { readonly kind: "toolResult"; readonly toolCallId: string; readonly toolName: string; readonly isError: boolean }
+	| { readonly kind: "userString"; readonly text: string }
+	| { readonly kind: "userParts"; readonly parts: readonly (string | null)[] }
+	| { readonly kind: "assistantParts"; readonly parts: readonly AssistantPartSnapshot[] };
+
 interface CachedCanonicalLine {
-	readonly contentRef: unknown;
-	readonly contentLen: number;
+	readonly snapshot: MessageValueSnapshot;
 	readonly line: string;
+	readonly lineDigest: string;
 }
 
 interface DigestChainEntry {
-	readonly msg: UserMessage | AssistantMessage | ToolResultMessage;
-	readonly contentRef: unknown;
-	readonly contentLen: number;
+	readonly msgRef: WeakRef<UserMessage | AssistantMessage | ToolResultMessage>;
+	readonly lineDigest: string;
 	readonly hash?: crypto.Hash;
 }
 
@@ -163,28 +180,125 @@ const DIGEST_CHECKPOINT_STRIDE = 16;
 const MAX_DIGEST_CHAINS = 2;
 const recentDigestChains: DigestChainEntry[][] = [];
 
-function messageContentMeta(msg: UserMessage | AssistantMessage | ToolResultMessage): {
-	contentRef: unknown;
-	contentLen: number;
-} {
+function snapshotMessageValues(
+	msg: UserMessage | AssistantMessage | ToolResultMessage,
+): MessageValueSnapshot | undefined {
 	if (msg.role === "toolResult") {
 		return {
-			contentRef: `${msg.toolCallId}:${msg.toolName}:${msg.isError ? 1 : 0}`,
-			contentLen: 0,
+			kind: "toolResult",
+			toolCallId: msg.toolCallId,
+			toolName: msg.toolName,
+			isError: msg.isError,
 		};
 	}
-	return { contentRef: msg.content, contentLen: msg.content.length };
+	if (msg.role === "user") {
+		if (typeof msg.content === "string") {
+			return { kind: "userString", text: msg.content };
+		}
+		const parts: Array<string | null> = [];
+		for (const part of msg.content) {
+			parts.push(part.type === "image" ? null : part.text);
+		}
+		return { kind: "userParts", parts };
+	}
+	const parts: AssistantPartSnapshot[] = [];
+	for (const part of msg.content) {
+		if (part.type === "text") {
+			parts.push({ type: "text", text: part.text });
+		} else if (part.type === "thinking") {
+			parts.push({ type: "thinking", thinking: part.thinking });
+		} else {
+			const args = part.arguments;
+			if (!args || typeof args !== "object" || Array.isArray(args)) {
+				return undefined;
+			}
+			const flatArgs: Array<readonly [string, string | number | boolean | null | undefined]> = [];
+			for (const [k, v] of Object.entries(args)) {
+				if (v !== null && typeof v === "object") {
+					// Nested mutable object/array in toolCall.arguments: skip caching to stay exact on deep mutations.
+					return undefined;
+				}
+				flatArgs.push([k, v as string | number | boolean | null | undefined]);
+			}
+			parts.push({ type: "toolCall", id: part.id, name: part.name, flatArgs });
+		}
+	}
+	return { kind: "assistantParts", parts };
 }
 
-function getCanonicalMessageLine(msg: UserMessage | AssistantMessage | ToolResultMessage): string {
-	const { contentRef, contentLen } = messageContentMeta(msg);
+function matchesMessageSnapshot(
+	msg: UserMessage | AssistantMessage | ToolResultMessage,
+	snap: MessageValueSnapshot,
+): boolean {
+	if (msg.role === "toolResult") {
+		return (
+			snap.kind === "toolResult" &&
+			snap.toolCallId === msg.toolCallId &&
+			snap.toolName === msg.toolName &&
+			snap.isError === msg.isError
+		);
+	}
+	if (msg.role === "user") {
+		if (typeof msg.content === "string") {
+			return snap.kind === "userString" && snap.text === msg.content;
+		}
+		if (snap.kind !== "userParts" || snap.parts.length !== msg.content.length) {
+			return false;
+		}
+		for (let i = 0; i < msg.content.length; i++) {
+			const part = msg.content[i];
+			const expected = snap.parts[i];
+			if (part.type === "image") {
+				if (expected !== null) return false;
+			} else if (expected !== part.text) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (snap.kind !== "assistantParts" || snap.parts.length !== msg.content.length) {
+		return false;
+	}
+	for (let i = 0; i < msg.content.length; i++) {
+		const part = msg.content[i];
+		const expected = snap.parts[i];
+		if (part.type !== expected.type) return false;
+		if (part.type === "text" && expected.type === "text") {
+			if (part.text !== expected.text) return false;
+		} else if (part.type === "thinking" && expected.type === "thinking") {
+			if (part.thinking !== expected.thinking) return false;
+		} else if (part.type === "toolCall" && expected.type === "toolCall") {
+			if (part.id !== expected.id || part.name !== expected.name) return false;
+			const args = part.arguments;
+			if (!args || typeof args !== "object" || Array.isArray(args)) return false;
+			const keys = Object.keys(args);
+			if (keys.length !== expected.flatArgs.length) return false;
+			for (let j = 0; j < keys.length; j++) {
+				const [ek, ev] = expected.flatArgs[j];
+				if (keys[j] !== ek || !Object.is(args[ek], ev)) return false;
+			}
+		}
+	}
+	return true;
+}
+
+function getCanonicalMessageLine(msg: UserMessage | AssistantMessage | ToolResultMessage): {
+	line: string;
+	lineDigest: string;
+} {
 	const cached = canonicalLineCache.get(msg);
-	if (cached && cached.contentRef === contentRef && cached.contentLen === contentLen) {
-		return cached.line;
+	if (cached && matchesMessageSnapshot(msg, cached.snapshot)) {
+		return { line: cached.line, lineDigest: cached.lineDigest };
 	}
 	const line = `${JSON.stringify(canonicalizeMessage(msg))}\n`;
-	canonicalLineCache.set(msg, { contentRef, contentLen, line });
-	return line;
+	const lineDigest = crypto.createHash("sha256").update(line).digest("hex");
+	const snapshot = snapshotMessageValues(msg);
+	if (snapshot) {
+		canonicalLineCache.set(msg, { snapshot, line, lineDigest });
+	} else {
+		canonicalLineCache.delete(msg);
+	}
+	return { line, lineDigest };
 }
 
 /**
@@ -209,9 +323,9 @@ export function computeTranscriptDigest(
 		for (let i = 0; i < maxCheck; i++) {
 			const msg = visibleMessages[i];
 			const entry = chain[i];
-			if (entry.msg !== msg) break;
-			const meta = messageContentMeta(msg);
-			if (entry.contentRef !== meta.contentRef || entry.contentLen !== meta.contentLen) break;
+			if (entry.msgRef.deref() !== msg) break;
+			const { lineDigest } = getCanonicalMessageLine(msg);
+			if (entry.lineDigest !== lineDigest) break;
 			matched = i + 1;
 			if (entry.hash) {
 				lastCheckpointLen = matched;
@@ -233,16 +347,15 @@ export function computeTranscriptDigest(
 
 	for (let i = bestMatchedLen; i < count; i++) {
 		const msg = visibleMessages[i];
-		const meta = messageContentMeta(msg);
-		hash.update(getCanonicalMessageLine(msg));
+		const { line, lineDigest } = getCanonicalMessageLine(msg);
+		hash.update(line);
 		const keepCheckpoint =
 			i === count - 1 ||
 			i >= count - 4 ||
 			(i + 1) % DIGEST_CHECKPOINT_STRIDE === 0;
 		nextChain.push({
-			msg,
-			contentRef: meta.contentRef,
-			contentLen: meta.contentLen,
+			msgRef: new WeakRef(msg),
+			lineDigest,
 			...(keepCheckpoint ? { hash: hash.copy() } : {}),
 		});
 	}

@@ -424,18 +424,25 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			if (shouldBackgroundProbe) {
 				const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
 				if (releaseLock) {
-					const rechecked = readCachedCatalog();
-					if (isCatalogCacheFresh(rechecked)) {
-						applyCachedSnapshot(rechecked);
-						releaseLock();
-					} else {
-						backgroundRefreshController?.abort();
-						backgroundRefreshController = new AbortController();
-						refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
-							.catch(() => {})
-							.finally(() => {
-								releaseLock();
-							});
+					let handedOff = false;
+					try {
+						const rechecked = readCachedCatalog();
+						if (isCatalogCacheFresh(rechecked)) {
+							applyCachedSnapshot(rechecked);
+						} else {
+							backgroundRefreshController?.abort();
+							backgroundRefreshController = new AbortController();
+							handedOff = true;
+							refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
+								.catch(() => {})
+								.finally(() => {
+									releaseLock();
+								});
+						}
+					} finally {
+						if (!handedOff) {
+							releaseLock();
+						}
 					}
 				}
 			}
@@ -450,18 +457,25 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		if (ctx.hasUI && ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && !isCatalogCacheFresh(readCachedCatalog())) {
 			const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
 			if (releaseLock) {
-				const rechecked = readCachedCatalog();
-				if (isCatalogCacheFresh(rechecked)) {
-					applyCachedSnapshot(rechecked);
-					releaseLock();
-				} else {
-					backgroundRefreshController?.abort();
-					backgroundRefreshController = new AbortController();
-					refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
-						.catch(() => {})
-						.finally(() => {
-							releaseLock();
-						});
+				let handedOff = false;
+				try {
+					const rechecked = readCachedCatalog();
+					if (isCatalogCacheFresh(rechecked)) {
+						applyCachedSnapshot(rechecked);
+					} else {
+						backgroundRefreshController?.abort();
+						backgroundRefreshController = new AbortController();
+						handedOff = true;
+						refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
+							.catch(() => {})
+							.finally(() => {
+								releaseLock();
+							});
+					}
+				} finally {
+					if (!handedOff) {
+						releaseLock();
+					}
 				}
 			}
 		}

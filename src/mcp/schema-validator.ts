@@ -198,6 +198,9 @@ function validateNode(
 	if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
 		let okCount = 0;
 		for (const branch of schema.oneOf) {
+			if (branch === false) {
+				continue;
+			}
 			if (!branch || typeof branch !== "object") {
 				okCount++;
 			} else {

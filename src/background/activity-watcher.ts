@@ -643,6 +643,7 @@ export class AgyActivityWatcher {
 		pending: boolean;
 		validUntilMs: number;
 		childIds: string[];
+		subagentFiles: string[];
 	} {
 		const includeDaemons = options.includeDaemons ?? true;
 		const includeParkedSwarm = options.includeParkedSwarm ?? true;
@@ -656,7 +657,12 @@ export class AgyActivityWatcher {
 
 		const activity = this.refresh();
 		if (activity.tasks.some((task) => !task.finished && (includeDaemons || !task.daemon))) {
-			return { pending: true, validUntilMs: Number.POSITIVE_INFINITY, childIds: [] };
+			return {
+				pending: true,
+				validUntilMs: Number.POSITIVE_INFINITY,
+				childIds: [],
+				subagentFiles: [...this.subagentDirFiles],
+			};
 		}
 
 		let silentPending = false;
@@ -694,6 +700,7 @@ export class AgyActivityWatcher {
 					pending: true,
 					validUntilMs: Number.POSITIVE_INFINITY,
 					childIds: Array.from(observedChildIds),
+					subagentFiles: [...this.subagentDirFiles],
 				};
 			}
 			if (member.state === "working") {
@@ -714,12 +721,14 @@ export class AgyActivityWatcher {
 				pending: true,
 				validUntilMs: silentValidUntilMs,
 				childIds: Array.from(observedChildIds),
+				subagentFiles: [...this.subagentDirFiles],
 			};
 		}
 		return {
 			pending: false,
 			validUntilMs: Number.POSITIVE_INFINITY,
 			childIds: Array.from(observedChildIds),
+			subagentFiles: [...this.subagentDirFiles],
 		};
 	}
 

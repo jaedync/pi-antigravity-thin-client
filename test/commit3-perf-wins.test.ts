@@ -223,6 +223,25 @@ describe("Commit 3: SQLite coalescing, configOptions init, watcher backoff, NDJS
 			assert.equal(combinedNoTools.latestGen?.stepIdx, 4);
 			assert.equal(combinedNoTools.latestGen?.plannedToolCalls, undefined);
 			assert.equal(combinedNoTools.upstream?.snapshots.length, 0);
+
+			// M1 regression: a newer step_type=15 row whose metadata lacks field 9 must fall back to step 4.
+			const db2 = new DatabaseSync(dbPath);
+			db2.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)").run(
+				5,
+				15,
+				3,
+				encodeVarintField(1, 99),
+				null,
+			);
+			db2.close();
+			const fallbackGen = await readSqliteStepTelemetry(cfg, sessionId, {
+				afterStepIdx: -1,
+				afterGenIdx: 2,
+				includePlannedToolCount: false,
+				includeUpstream: false,
+				retryDelaysMs: [],
+			});
+			assert.equal(fallbackGen.latestGen?.stepIdx, 4, "must skip newer row lacking field 9 usage");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -517,5 +536,22 @@ rl.on("line", (line) => {
 		const extended = [...messages, { role: "user" as const, content: "final", timestamp: 999 }];
 		const extendedCloned = JSON.parse(JSON.stringify(extended)) as typeof extended;
 		assert.equal(computeTranscriptDigest(extended), computeTranscriptDigest(extendedCloned));
+
+		// H3 regression: in-place mutation of msg.content block text or toolCall arguments must NOT return stale digest
+		const mutableUser: UserMessage = {
+			role: "user",
+			content: [{ type: "text", text: "alpha" }],
+			timestamp: 1,
+		};
+		const d1 = computeTranscriptDigest([mutableUser]);
+		if (Array.isArray(mutableUser.content) && mutableUser.content[0]?.type === "text") {
+			mutableUser.content[0].text = "beta";
+		}
+		const d2 = computeTranscriptDigest([mutableUser]);
+		const dFresh = computeTranscriptDigest(
+			JSON.parse(JSON.stringify([mutableUser])) as UserMessage[],
+		);
+		assert.notEqual(d2, d1, "in-place text mutation must change digest");
+		assert.equal(d2, dFresh, "in-place text mutation must match fresh digest");
 	});
 });

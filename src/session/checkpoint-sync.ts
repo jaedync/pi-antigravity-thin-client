@@ -390,30 +390,35 @@ export interface SqliteStepTelemetryResult {
 }
 
 function readLatestGenerationUsageFromDb(
-	db: import("node:sqlite").DatabaseSync,
+	db: DatabaseSync,
 	afterStepIdx: number,
 	includePlannedToolCount: boolean,
 ): SqliteGenerationUsage | undefined {
 	const sql = includePlannedToolCount
-		? "SELECT idx, metadata, step_payload FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 1"
-		: "SELECT idx, metadata FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 1";
-	const row = db.prepare(sql).get(afterStepIdx) as
-		| { idx: number; metadata?: Uint8Array | null; step_payload?: Uint8Array | null }
-		| undefined;
-	if (!row?.metadata || row.metadata.byteLength === 0) return undefined;
-	const usage = parseStepMetadataGenerationUsage(row.metadata, row.idx);
-	if (!usage) return undefined;
-	if (includePlannedToolCount && row.step_payload && row.step_payload.byteLength > 0) {
-		const toolCount = parseStepPayloadPlannedToolCount(row.step_payload);
-		if (toolCount > 0) {
-			usage.plannedToolCalls = toolCount;
+		? "SELECT idx, metadata, step_payload FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx DESC"
+		: "SELECT idx, metadata FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx DESC";
+	for (const rawRow of db.prepare(sql).iterate(afterStepIdx)) {
+		const row = rawRow as {
+			idx: number;
+			metadata?: Uint8Array | null;
+			step_payload?: Uint8Array | null;
+		};
+		if (!row.metadata || row.metadata.byteLength === 0) continue;
+		const usage = parseStepMetadataGenerationUsage(row.metadata, row.idx);
+		if (!usage) continue;
+		if (includePlannedToolCount && row.step_payload && row.step_payload.byteLength > 0) {
+			const toolCount = parseStepPayloadPlannedToolCount(row.step_payload);
+			if (toolCount > 0) {
+				usage.plannedToolCalls = toolCount;
+			}
 		}
+		return usage;
 	}
-	return usage;
+	return undefined;
 }
 
 function readUpstreamRequestsFromDb(
-	db: import("node:sqlite").DatabaseSync,
+	db: DatabaseSync,
 	afterGenIdx: number,
 ): SqliteUpstreamQueryResult {
 	const rows = db

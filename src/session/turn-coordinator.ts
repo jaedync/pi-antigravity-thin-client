@@ -1231,15 +1231,30 @@ export class TurnCoordinator {
 		}
 
 		if (
-			this.shouldRecycleConnection(
-				ledger.conn,
-				Date.now(),
-				this.currentConfig.recycleWorkerRssMb,
-				this.currentConfig.recycleWorkerMaxAgeHours,
-				readProcessGroupRssBytes,
-			)
+			this.currentConfig.recycleWorkerRssMb > 0 ||
+			this.currentConfig.recycleWorkerMaxAgeHours > 0
 		) {
-			await this.releaseIdleAgyProcesses({ idleMs: Number.POSITIVE_INFINITY });
+			const rssCache = new Map<number, number | undefined>();
+			const readRssOnce = (pid: number): number | undefined => {
+				if (rssCache.has(pid)) return rssCache.get(pid);
+				const val = readProcessGroupRssBytes(pid);
+				rssCache.set(pid, val);
+				return val;
+			};
+			if (
+				this.shouldRecycleConnection(
+					ledger.conn,
+					Date.now(),
+					this.currentConfig.recycleWorkerRssMb,
+					this.currentConfig.recycleWorkerMaxAgeHours,
+					readRssOnce,
+				)
+			) {
+				await this.releaseIdleAgyProcesses({
+					idleMs: Number.POSITIVE_INFINITY,
+					readProcessRssBytes: readRssOnce,
+				});
+			}
 		}
 	}
 
@@ -1303,6 +1318,7 @@ export class TurnCoordinator {
 			list.push(ledger);
 			byConn.set(ledger.conn, list);
 		}
+		const tornDownConns = new Set<AcpClientConnection>();
 		const recycledConns = new Set<AcpClientConnection>();
 		for (const [conn, ledgers] of byConn) {
 			if (!conn.isAlive) continue;
@@ -1329,6 +1345,7 @@ export class TurnCoordinator {
 				if (busy() || this.ledgers.get(ledger.piSessionKey) !== ledger) continue;
 				await this.teardownLedger(ledger);
 			}
+			tornDownConns.add(conn);
 			if (recycleDue) {
 				recycledConns.add(conn);
 			}
@@ -1337,18 +1354,22 @@ export class TurnCoordinator {
 		if (busy()) return 0;
 		const inUse = new Set<AcpClientConnection>();
 		for (const ledger of this.ledgers.values()) inUse.add(ledger.conn);
-		let stopped = 0;
-		for (const conn of recycledConns) {
-			if (!inUse.has(conn) && !conn.hasOpenWork && conn.isAlive) {
-				await this.processManager.evict(conn);
-				stopped++;
-			}
-		}
-		stopped += await this.processManager.releaseIdle(
+		let stopped = await this.processManager.releaseIdle(
 			(conn) => inUse.has(conn),
 			options.idleMs,
 			nowMs,
 		);
+		for (const conn of tornDownConns) {
+			if (!inUse.has(conn) && !conn.hasOpenWork && conn.isAlive) {
+				if (
+					recycledConns.has(conn) ||
+					this.shouldRecycleConnection(conn, nowMs, recycleRssMb, recycleMaxAgeHours, readRssBytes)
+				) {
+					await this.processManager.evict(conn);
+					stopped++;
+				}
+			}
+		}
 		return stopped;
 	}
 

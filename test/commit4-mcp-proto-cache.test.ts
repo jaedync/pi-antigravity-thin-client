@@ -167,6 +167,10 @@ describe("Commit 4: MCP non-object guards, oneOf validation, protobuf dedup, ato
 		assert.ok(both.issues.some((i) => /oneOf/i.test(i.message)));
 		// Matches NEITHER branch -> invalid
 		assert.equal(validateToolArguments("test", "hello", schema).valid, false);
+
+		// L2 regression: boolean false branch inside oneOf must not count as matching
+		const withFalseBranch = { oneOf: [false, { type: "number" }] };
+		assert.equal(validateToolArguments("test", 42, withFalseBranch).valid, true);
 	});
 
 	it("parses step metadata and planned tool counts even when preceding fields have 64-bit negative varints", () => {

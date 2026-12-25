@@ -420,4 +420,66 @@ describe("Commit 2: Worker RSS/age recycling, silent staleness TTL, and pending-
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("invalidates agyHasPendingWork cache on in-place subagents/*.json state changes (H2 regression)", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-subagent-inplace-"));
+		clearAgyPendingWorkCache();
+		try {
+			const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, geminiDir: path.join(root, ".gemini") };
+			const brain = path.join(config.geminiDir, config.appDataDirName, "brain");
+			const sysDir = path.join(brain, CONV, ".system_generated");
+			const subId = "dddd5555-1111-2222-3333-888888888888";
+			fs.mkdirSync(path.join(sysDir, "logs"), { recursive: true });
+			fs.mkdirSync(path.join(sysDir, "subagents"), { recursive: true });
+			fs.mkdirSync(path.join(brain, subId, ".system_generated", "logs"), { recursive: true });
+
+			const subFile = path.join(sysDir, "subagents", `${subId}.json`);
+			fs.writeFileSync(
+				subFile,
+				JSON.stringify({
+					conversationId: subId,
+					subagentDescriptor: { role: "Worker" },
+					state: "SUBAGENT_STATE_KILLED",
+					spawnStepIndex: 1,
+				}),
+			);
+			const t0 = Date.parse("2026-12-24T12:00:00Z");
+			assert.equal(agyHasPendingWork(config, CONV, { nowMs: t0 }), false);
+
+			// Overwrite subagents/<id>.json in place (parent dir mtime unchanged on POSIX).
+			fs.writeFileSync(
+				subFile,
+				JSON.stringify({
+					conversationId: subId,
+					subagentDescriptor: { role: "Worker" },
+					state: "SUBAGENT_STATE_ALIVE",
+					spawnStepIndex: 1,
+				}),
+			);
+			assert.equal(
+				agyHasPendingWork(config, CONV, { nowMs: t0 + 1_000 }),
+				true,
+				"in-place revival of subagent record must invalidate pending-work cache",
+			);
+
+			// Overwrite back to KILLED in place.
+			fs.writeFileSync(
+				subFile,
+				JSON.stringify({
+					conversationId: subId,
+					subagentDescriptor: { role: "Worker" },
+					state: "SUBAGENT_STATE_KILLED",
+					spawnStepIndex: 1,
+				}),
+			);
+			assert.equal(
+				agyHasPendingWork(config, CONV, { nowMs: t0 + 2_000 }),
+				false,
+				"in-place kill of subagent record must invalidate pending-work cache",
+			);
+		} finally {
+			clearAgyPendingWorkCache();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
