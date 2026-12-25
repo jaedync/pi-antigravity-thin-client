@@ -5251,6 +5251,9 @@ export class TurnCoordinator {
 			this.httpMcpBridge.unregisterSessionBinding(ledger.mcpToken);
 		}
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Session closed");
-		await ledger.conn.closeSessionSafe(ledger.agySessionId);
+		const closed = await ledger.conn.closeSessionSafe(ledger.agySessionId);
+		if (!closed) {
+			await this.processManager.evict(ledger.conn);
+		}
 	}
 }

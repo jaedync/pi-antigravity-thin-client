@@ -45,7 +45,62 @@ export const CLIENT_INFO_NAME = "pi-antigravity-thin-client";
 export const CLIENT_INFO_VERSION = readPackageVersion();
 /** Allow up to 90s for cold ~1 GB PyInstaller runtime extraction before failing initialize. */
 export const INITIALIZE_TIMEOUT_MS = 90_000;
+const DEFAULT_SESSION_CLOSE_TIMEOUT_MS = 3_000;
+const DEFAULT_ORPHANED_RPC_TTL_MS = 60_000;
 const SAFE_SESSION_ID_RE = /^[\w-]+$/;
+
+function isEsrchError(error: unknown): boolean {
+	return error instanceof Error && "code" in error && error.code === "ESRCH";
+}
+
+function signalPosixProcessGroup(pid: number | undefined, sig: NodeJS.Signals): boolean {
+	if (
+		process.platform === "win32" ||
+		typeof pid !== "number" ||
+		!Number.isInteger(pid) ||
+		pid <= 0
+	) {
+		return false;
+	}
+	try {
+		process.kill(-pid, sig);
+		return true;
+	} catch (error) {
+		if (isEsrchError(error)) {
+			return false;
+		}
+		return false;
+	}
+}
+
+const liveManagedConnections = new Set<AcpClientConnection>();
+let processExitCleanupRegistered = false;
+
+function registerConnectionForExitCleanup(conn: AcpClientConnection): void {
+	liveManagedConnections.add(conn);
+	if (!processExitCleanupRegistered) {
+		processExitCleanupRegistered = true;
+		process.once("exit", () => {
+			processExitCleanupRegistered = false;
+			for (const active of Array.from(liveManagedConnections)) {
+				active.terminateSyncOnProcessExit();
+			}
+			liveManagedConnections.clear();
+		});
+	}
+}
+
+export interface AcpClientConnectionOptions {
+	sessionCloseTimeoutMs?: number;
+	orphanedRpcTtlMs?: number;
+	onClose?: (conn: AcpClientConnection) => void;
+	onSessionCloseTimeout?: (conn: AcpClientConnection) => void;
+}
+
+export interface AcpProcessManagerOptions {
+	sessionCloseTimeoutMs?: number;
+	orphanedRpcTtlMs?: number;
+}
 
 export class AcpRpcError extends Error {
 	readonly code: number;
@@ -449,15 +504,26 @@ function scheduleOrphanedSessionDbCleanup(
 export class AcpClientConnection {
 	readonly binary: ResolvedBinary;
 	readonly profile: AcpProcessProfile;
+	readonly startedAtMs: number = Date.now();
 	private readonly proc: ChildProcessWithoutNullStreams;
 	private readonly managedAgentDir?: string;
 	private readonly pending = new Map<JsonRpcId, PendingRpc>();
 	/** 记录调用方提前 abort 或超时的 `session/new` / `session/resume` 请求，在后端迟到回包时立即关闭孤儿 worker */
-	private readonly orphanedSessionOpenRpcs = new Map<JsonRpcId, string>();
+	private readonly orphanedSessionOpenRpcs = new Map<
+		JsonRpcId,
+		{ method: string; expiresAtMs: number }
+	>();
 	private readonly activeSessions = new Set<string>();
 	private readonly stderrTail: string[] = [];
+	private readonly sessionCloseTimeoutMs: number;
+	private readonly orphanedRpcTtlMs: number;
+	private readonly onCloseCallback?: (conn: AcpClientConnection) => void;
+	private readonly onSessionCloseTimeoutCallback?: (conn: AcpClientConnection) => void;
 	private nextRpcId = 1;
 	private closed = false;
+	private disposing = false;
+	private closeTimedOut = false;
+	private disposePromise?: Promise<void>;
 	private initPromise?: Promise<AcpInitializeResult>;
 	private initResult?: AcpInitializeResult;
 	private handlers: AcpServerHandlers;
@@ -467,10 +533,16 @@ export class AcpClientConnection {
 		profile: AcpProcessProfile,
 		handlers: AcpServerHandlers = {},
 		env: NodeJS.ProcessEnv = process.env,
+		options: AcpClientConnectionOptions = {},
 	) {
 		this.binary = binary;
 		this.profile = profile;
 		this.handlers = handlers;
+		this.sessionCloseTimeoutMs =
+			options.sessionCloseTimeoutMs ?? DEFAULT_SESSION_CLOSE_TIMEOUT_MS;
+		this.orphanedRpcTtlMs = options.orphanedRpcTtlMs ?? DEFAULT_ORPHANED_RPC_TTL_MS;
+		this.onCloseCallback = options.onClose;
+		this.onSessionCloseTimeoutCallback = options.onSessionCloseTimeout;
 
 		const { effectiveAgentName, managedAgentDir } =
 			resolveManagedAgentMaterialization(profile);
@@ -505,6 +577,7 @@ export class AcpClientConnection {
 			detached: process.platform !== "win32",
 			windowsHide: true,
 		});
+		registerConnectionForExitCleanup(this);
 
 		this.proc.stdin.on("error", () => {
 			// 子进程意外退出时忽略底层管道异步 EPIPE，交由 proc close/error 统一拒绝在途请求
@@ -541,11 +614,18 @@ export class AcpClientConnection {
 		});
 		this.proc.on("close", (code, signal) => {
 			this.closed = true;
+			signalPosixProcessGroup(this.proc.pid, "SIGTERM");
+			liveManagedConnections.delete(this);
 			const tail = this.stderrTail.length > 0 ? `: ${this.stderrTail.slice(-3).join(" | ")}` : "";
 			this.failAllPending(
 				new Error(`Antigravity ACP process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${tail}`),
 			);
+			this.onCloseCallback?.(this);
 		});
+	}
+
+	get pid(): number | undefined {
+		return this.proc.pid;
 	}
 
 	get isAlive(): boolean {
@@ -554,7 +634,30 @@ export class AcpClientConnection {
 
 	/** Fork: an RPC is waiting for agy, or a session on this process is still open. */
 	get hasOpenWork(): boolean {
+		if (this.orphanedSessionOpenRpcs.size > 0) {
+			const now = Date.now();
+			for (const [id, entry] of this.orphanedSessionOpenRpcs) {
+				if (entry.expiresAtMs <= now) {
+					this.orphanedSessionOpenRpcs.delete(id);
+				}
+			}
+		}
 		return this.pending.size > 0 || this.activeSessions.size > 0 || this.orphanedSessionOpenRpcs.size > 0;
+	}
+
+	/** Synchronous best-effort teardown invoked from Node's process exit hook. */
+	terminateSyncOnProcessExit(): void {
+		const pid = this.proc.pid;
+		if (process.platform !== "win32") {
+			signalPosixProcessGroup(pid, "SIGTERM");
+		}
+		if (this.proc.exitCode === null && !this.proc.killed) {
+			try {
+				this.proc.kill("SIGTERM");
+			} catch {
+				// Ignore already-exited processes during shutdown.
+			}
+		}
 	}
 
 	get capabilities(): AcpInitializeResult["agentCapabilities"] | undefined {
@@ -637,7 +740,10 @@ export class AcpClientConnection {
 				entry.timer = setTimeout(() => {
 					this.pending.delete(id);
 					if (tracksSessionOpen) {
-						this.orphanedSessionOpenRpcs.set(id, method);
+						this.orphanedSessionOpenRpcs.set(id, {
+							method,
+							expiresAtMs: Date.now() + this.orphanedRpcTtlMs,
+						});
 					}
 					entry.cleanupAbort?.();
 					reject(new Error(`ACP request ${method} timed out (${options.timeoutMs} ms)`));
@@ -649,7 +755,10 @@ export class AcpClientConnection {
 					if (!this.pending.has(id)) return;
 					this.pending.delete(id);
 					if (tracksSessionOpen) {
-						this.orphanedSessionOpenRpcs.set(id, method);
+						this.orphanedSessionOpenRpcs.set(id, {
+							method,
+							expiresAtMs: Date.now() + this.orphanedRpcTtlMs,
+						});
 					}
 					if (entry.timer) clearTimeout(entry.timer);
 					reject(options.signal?.reason ?? new Error(`ACP request ${method} aborted`));
@@ -677,63 +786,94 @@ export class AcpClientConnection {
 		});
 	}
 
-	async closeSessionSafe(sessionId: string): Promise<void> {
+	async closeSessionSafe(
+		sessionId: string,
+		timeoutMs: number = this.sessionCloseTimeoutMs,
+	): Promise<boolean> {
 		this.activeSessions.delete(sessionId);
-		if (!this.isAlive) return;
+		if (!this.isAlive) return true;
 		try {
-			await this.request("session/close", { sessionId }, { timeoutMs: 3_000 });
-		} catch {
+			await this.request("session/close", { sessionId }, { timeoutMs });
+			return true;
+		} catch (error) {
+			const timedOut = error instanceof Error && /timed out/i.test(error.message);
+			if (timedOut) {
+				this.closeTimedOut = true;
+				if (!this.disposing) {
+					this.onSessionCloseTimeoutCallback?.(this);
+				}
+				return false;
+			}
 			// 会话已关闭或进程退出时静默忽略
+			return true;
 		}
 	}
 
 	/** 优雅关闭连接、清理临时挂载 Agent 描述并在超时后回收跨平台子进程树 */
 	async dispose(): Promise<void> {
-		if (this.closed) {
-			return;
+		if (this.disposePromise) {
+			return this.disposePromise;
 		}
+		this.disposePromise = this.disposeInternal();
+		return this.disposePromise;
+	}
+
+	private async disposeInternal(): Promise<void> {
+		this.disposing = true;
 		const sessions = Array.from(this.activeSessions);
 		this.activeSessions.clear();
 
-		for (const sessionId of sessions) {
-			await this.closeSessionSafe(sessionId);
-		}
+		const closeResults = await Promise.allSettled(
+			sessions.map((sessionId) => this.closeSessionSafe(sessionId)),
+		);
+		const anyCloseTimedOut =
+			this.closeTimedOut ||
+			closeResults.some((result) => result.status === "fulfilled" && result.value === false);
 
 		if (this.isAlive) {
-			const exitedGracefully = await new Promise<boolean>((resolve) => {
-				let settled = false;
-				let killTimer: ReturnType<typeof setTimeout> | undefined;
-				const finish = (graceful: boolean) => {
-					if (settled) return;
-					settled = true;
-					if (killTimer) {
-						clearTimeout(killTimer);
-						killTimer = undefined;
-					}
-					resolve(graceful);
-				};
-
-				this.proc.once("close", () => finish(true));
-				try {
-					this.proc.stdin.end();
-				} catch {
-					// 忽略管道关闭异常
-				}
-
-				killTimer = setTimeout(() => {
-					if (!settled) {
-						finish(false);
-					}
-				}, 1_500);
-				killTimer.unref();
-			});
-
-			if (!exitedGracefully && this.proc.exitCode === null) {
+			if (anyCloseTimedOut) {
 				await this.forceKillProcessTree();
+			} else {
+				const exitedGracefully = await new Promise<boolean>((resolve) => {
+					let settled = false;
+					let killTimer: ReturnType<typeof setTimeout> | undefined;
+					const finish = (graceful: boolean) => {
+						if (settled) return;
+						settled = true;
+						if (killTimer) {
+							clearTimeout(killTimer);
+							killTimer = undefined;
+						}
+						resolve(graceful);
+					};
+
+					this.proc.once("close", () => finish(true));
+					try {
+						this.proc.stdin.end();
+					} catch {
+						// 忽略管道关闭异常
+					}
+
+					killTimer = setTimeout(() => {
+						if (!settled) {
+							finish(false);
+						}
+					}, 1_500);
+					killTimer.unref();
+				});
+
+				if (!exitedGracefully && this.proc.exitCode === null) {
+					await this.forceKillProcessTree();
+				}
 			}
 		}
 
+		// Always signal the POSIX process group even after a fast front-launcher exit so detached
+		// worker children cannot survive as orphans.
+		signalPosixProcessGroup(this.proc.pid, "SIGTERM");
+		liveManagedConnections.delete(this);
 		this.closed = true;
+		this.orphanedSessionOpenRpcs.clear();
 		try {
 			this.proc.stdin.destroy();
 			this.proc.stdout.destroy();
@@ -742,8 +882,6 @@ export class AcpClientConnection {
 		} catch {
 			// 忽略流释放异常
 		}
-		// 保留确定性哈希目录 pi-bridge-<hash>，避免并发运行的多个 Pi 进程误删彼此正在使用的配置目录
-		void this.managedAgentDir;
 	}
 
 	private async forceKillProcessTree(): Promise<void> {
@@ -821,21 +959,23 @@ export class AcpClientConnection {
 			const entry = this.pending.get(msg.id);
 			if (!entry) {
 				// 回收调用方已被 abort/timeout 放弃但后端仍创建成功的孤儿会话，防止泄漏 agy acp --worker 子进程与空 .db
-				const orphanedMethod = this.orphanedSessionOpenRpcs.get(msg.id);
-				if (orphanedMethod) {
+				const orphaned = this.orphanedSessionOpenRpcs.get(msg.id);
+				if (orphaned) {
 					this.orphanedSessionOpenRpcs.delete(msg.id);
 					if ("result" in msg && msg.result && typeof msg.result === "object") {
 						const sid = (msg.result as { sessionId?: unknown }).sessionId;
 						if (typeof sid === "string" && sid.length > 0) {
-							void this.closeSessionSafe(sid).finally(() => {
-								if (orphanedMethod === "session/new") {
-									scheduleOrphanedSessionDbCleanup(
-										this.profile.geminiDir,
-										this.profile.appDataDirName,
-										sid,
-									);
-								}
-							});
+							this.closeSessionSafe(sid)
+								.catch(() => {})
+								.finally(() => {
+									if (orphaned.method === "session/new") {
+										scheduleOrphanedSessionDbCleanup(
+											this.profile.geminiDir,
+											this.profile.appDataDirName,
+											sid,
+										);
+									}
+								});
 						}
 					}
 				}
@@ -938,6 +1078,7 @@ export class AcpClientConnection {
 			entry.reject(error);
 		}
 		this.pending.clear();
+		this.orphanedSessionOpenRpcs.clear();
 	}
 }
 
@@ -985,17 +1126,42 @@ export class AcpProcessManager {
 	private readonly pool = new Map<string, AcpClientConnection>();
 	private readonly initializing = new Map<string, Promise<AcpClientConnection>>();
 	private readonly initializingConns = new Set<AcpClientConnection>();
+	private readonly initializingWaiters = new Map<string, number>();
 	/** Fork: when `acquire` last handed out each pooled process (src/session/idle-release.ts). */
-	private readonly lastAcquiredAtMs = new Map<AcpClientConnection, number>();
+	private readonly lastAcquiredAtMs = new WeakMap<AcpClientConnection, number>();
+	private readonly sessionCloseTimeoutMs?: number;
+	private readonly orphanedRpcTtlMs?: number;
 	private sharedHandlers: AcpServerHandlers = {};
 	private disposeEpoch = 0;
 	private onProcessAcquired?: () => void;
+
+	constructor(options: AcpProcessManagerOptions = {}) {
+		this.sessionCloseTimeoutMs = options.sessionCloseTimeoutMs;
+		this.orphanedRpcTtlMs = options.orphanedRpcTtlMs;
+	}
+
+	private pruneDeadPoolEntries(): void {
+		for (const [key, conn] of this.pool.entries()) {
+			if (!conn.isAlive) {
+				this.pool.delete(key);
+			}
+		}
+	}
+
+	private removeFromPool(target: AcpClientConnection): void {
+		for (const [key, conn] of this.pool.entries()) {
+			if (conn === target) {
+				this.pool.delete(key);
+			}
+		}
+	}
 
 	setOnProcessAcquired(listener: (() => void) | undefined): void {
 		this.onProcessAcquired = listener;
 	}
 
 	get hasLiveProcesses(): boolean {
+		this.pruneDeadPoolEntries();
 		return this.pool.size > 0 || this.initializingConns.size > 0;
 	}
 
@@ -1003,6 +1169,7 @@ export class AcpProcessManager {
 		config: BridgeConfig,
 		profileOverride?: Partial<AcpProcessProfile>,
 	): boolean {
+		this.pruneDeadPoolEntries();
 		const baseProfile = resolveProcessProfileForConfig(config);
 		const profile: AcpProcessProfile = { ...baseProfile, ...profileOverride };
 		const key = buildProfileKey(profile);
@@ -1036,6 +1203,7 @@ export class AcpProcessManager {
 		if (signal?.aborted) {
 			throw signal.reason ?? new Error("Request cancelled");
 		}
+		this.pruneDeadPoolEntries();
 
 		const baseProfile = resolveProcessProfileForConfig(config);
 		const profile: AcpProcessProfile = { ...baseProfile, ...profileOverride };
@@ -1049,16 +1217,40 @@ export class AcpProcessManager {
 			return existing;
 		}
 
+		this.initializingWaiters.set(key, (this.initializingWaiters.get(key) ?? 0) + 1);
+		let waiterActive = true;
+		const releaseWaiter = () => {
+			if (!waiterActive) return;
+			waiterActive = false;
+			const remaining = (this.initializingWaiters.get(key) ?? 1) - 1;
+			if (remaining <= 0) {
+				this.initializingWaiters.delete(key);
+			} else {
+				this.initializingWaiters.set(key, remaining);
+			}
+		};
+		signal?.addEventListener("abort", releaseWaiter, { once: true });
+
 		let initTask = this.initializing.get(key);
 		if (!initTask) {
 			const epochAtStart = this.disposeEpoch;
 			initTask = (async () => {
 				const binary = this.resolveBinary(config);
-				const conn = new AcpClientConnection(binary, profile, this.sharedHandlers);
+				const conn = new AcpClientConnection(binary, profile, this.sharedHandlers, process.env, {
+					sessionCloseTimeoutMs: this.sessionCloseTimeoutMs,
+					orphanedRpcTtlMs: this.orphanedRpcTtlMs,
+					onClose: (dead) => this.removeFromPool(dead),
+					onSessionCloseTimeout: (wedged) => {
+						this.evict(wedged).catch(() => {});
+					},
+				});
 				this.initializingConns.add(conn);
 				try {
 					await conn.ensureInitialized();
-					if (this.disposeEpoch !== epochAtStart) {
+					if (
+						this.disposeEpoch !== epochAtStart ||
+						(this.initializingWaiters.get(key) ?? 0) <= 0
+					) {
 						await conn.dispose();
 						throw new Error("Antigravity ACP process pool is closed");
 					}
@@ -1079,16 +1271,17 @@ export class AcpProcessManager {
 			this.initializing.set(key, initTask);
 		}
 
-		return racePromiseWithSignal(initTask, signal);
+		try {
+			return await racePromiseWithSignal(initTask, signal);
+		} finally {
+			signal?.removeEventListener("abort", releaseWaiter);
+			releaseWaiter();
+		}
 	}
 
 	/** 从连接池驱逐并强制销毁已卡死或状态异常的单个子进程连接 */
 	async evict(target: AcpClientConnection): Promise<void> {
-		for (const [key, conn] of this.pool.entries()) {
-			if (conn === target) {
-				this.pool.delete(key);
-			}
-		}
+		this.removeFromPool(target);
 		this.initializingConns.delete(target);
 		this.lastAcquiredAtMs.delete(target);
 		await target.dispose();
@@ -1103,6 +1296,7 @@ export class AcpProcessManager {
 		idleMs: number,
 		nowMs: number = Date.now(),
 	): Promise<number> {
+		this.pruneDeadPoolEntries();
 		const idle: AcpClientConnection[] = [];
 		for (const conn of this.pool.values()) {
 			const acquiredAt = this.lastAcquiredAtMs.get(conn) ?? 0;
@@ -1110,9 +1304,7 @@ export class AcpProcessManager {
 				idle.push(conn);
 			}
 		}
-		for (const conn of idle) {
-			await this.evict(conn);
-		}
+		await Promise.allSettled(idle.map((conn) => this.evict(conn)));
 		return idle.length;
 	}
 
@@ -1125,7 +1317,7 @@ export class AcpProcessManager {
 		this.pool.clear();
 		this.initializing.clear();
 		this.initializingConns.clear();
-		this.lastAcquiredAtMs.clear();
+		this.initializingWaiters.clear();
 		await Promise.allSettled(Array.from(connections, (conn) => conn.dispose()));
 	}
 }
