@@ -14,7 +14,11 @@ import {
 	subagentStartNote,
 	toAutonomousEntryData,
 } from "../ui/background-activity.ts";
-import { type ActivitySnapshot, AgyActivityWatcher } from "./activity-watcher.ts";
+import {
+	type ActivitySnapshot,
+	AgyActivityWatcher,
+	type PendingWorkOptions,
+} from "./activity-watcher.ts";
 import { type AutonomousTurn, formatDuration, singleLine } from "./agy-activity.ts";
 import type { TurnBlockingWorkSummary } from "./turn-wait-status.ts";
 import { LiveWork, type WorkSession } from "./live-work.ts";
@@ -317,11 +321,11 @@ export class BackgroundActivityController {
 	 * work (including daemons, parked swarm workers, and autonomous turns) for idle release.
 	 * Returns `undefined` when not watching `agySessionId`.
 	 */
-	hasPendingWork(agySessionId: string): boolean | undefined {
+	hasPendingWork(agySessionId: string, options?: PendingWorkOptions): boolean | undefined {
 		const watcher = this.watcher;
 		if (!watcher || watcher.agySessionId !== agySessionId) return undefined;
 		try {
-			return watcher.hasPendingWork();
+			return watcher.hasPendingWork(options);
 		} catch {
 			return true;
 		}

@@ -57,6 +57,16 @@ export interface BridgeConfig {
 	 */
 	idleReleaseMinutes: number;
 	/**
+	 * Fork: recycle an anchored idle agy worker process between turns once its process-group
+	 * Linux VmRSS exceeds this threshold in MiB (0 disables RSS-based recycling).
+	 */
+	recycleWorkerRssMb: number;
+	/**
+	 * Fork: recycle an anchored idle agy worker process between turns once its uptime exceeds
+	 * this threshold in hours (0 disables age-based recycling).
+	 */
+	recycleWorkerMaxAgeHours: number;
+	/**
 	 * Fork: whether to copy Antigravity's ACP `session_info_update` title into an unnamed
 	 * Pi session. Disabled by default so Pi's own session namer stays in control instead of
 	 * treating Antigravity's early title as a user-chosen `/name`.
@@ -95,6 +105,8 @@ export const DEFAULT_BRIDGE_CONFIG: Readonly<BridgeConfig> = {
 	sandbox: false,
 	mcpHoldLimitMs: 165_000,
 	idleReleaseMinutes: 30,
+	recycleWorkerRssMb: 768,
+	recycleWorkerMaxAgeHours: 6,
 	syncSessionTitle: false,
 	geminiDir: path.join(os.homedir(), ".gemini"),
 	appDataDirName: "antigravity-cli",
@@ -157,6 +169,24 @@ function parseIdleReleaseMinutes(value: unknown, fallback: number): number {
 		return fallback;
 	}
 	return Math.min(24 * 60, Math.floor(value));
+}
+
+/** MiB threshold for between-turn worker RSS recycling: 0 disables, else clamped to [128, 32768]. */
+function parseRecycleWorkerRssMb(value: unknown, fallback: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+		return fallback;
+	}
+	if (value === 0) return 0;
+	return Math.max(128, Math.min(32_768, Math.floor(value)));
+}
+
+/** Uptime hours threshold for between-turn worker age recycling: 0 disables, else clamped to [0.25, 168]. */
+function parseRecycleWorkerMaxAgeHours(value: unknown, fallback: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+		return fallback;
+	}
+	if (value === 0) return 0;
+	return Math.max(0.25, Math.min(168, value));
 }
 
 function readJsonFileSafe(filePath: string): Record<string, unknown> | undefined {
@@ -267,6 +297,14 @@ function applyRawConfigObject(base: BridgeConfig, raw: Record<string, unknown>):
 		next.mcpHoldLimitMs = Math.max(5_000, Math.min(175_000, Math.floor(raw.mcpHoldLimitMs)));
 	}
 	next.idleReleaseMinutes = parseIdleReleaseMinutes(raw.idleReleaseMinutes, next.idleReleaseMinutes);
+	next.recycleWorkerRssMb = parseRecycleWorkerRssMb(
+		raw.recycleWorkerRssMb,
+		next.recycleWorkerRssMb,
+	);
+	next.recycleWorkerMaxAgeHours = parseRecycleWorkerMaxAgeHours(
+		raw.recycleWorkerMaxAgeHours,
+		next.recycleWorkerMaxAgeHours,
+	);
 	next.syncSessionTitle = parseStrictBoolean(raw.syncSessionTitle, next.syncSessionTitle);
 
 	if (typeof raw.agyBin === "string" && raw.agyBin.trim().length > 0) {
@@ -322,6 +360,18 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
 		config.idleReleaseMinutes = parseIdleReleaseMinutes(
 			Number(env.PI_AGY_IDLE_RELEASE_MINUTES),
 			config.idleReleaseMinutes,
+		);
+	}
+	if (env.PI_AGY_RECYCLE_WORKER_RSS_MB?.trim()) {
+		config.recycleWorkerRssMb = parseRecycleWorkerRssMb(
+			Number(env.PI_AGY_RECYCLE_WORKER_RSS_MB),
+			config.recycleWorkerRssMb,
+		);
+	}
+	if (env.PI_AGY_RECYCLE_WORKER_MAX_AGE_HOURS?.trim()) {
+		config.recycleWorkerMaxAgeHours = parseRecycleWorkerMaxAgeHours(
+			Number(env.PI_AGY_RECYCLE_WORKER_MAX_AGE_HOURS),
+			config.recycleWorkerMaxAgeHours,
 		);
 	}
 	if (env.PI_AGY_SYNC_SESSION_TITLE !== undefined) {

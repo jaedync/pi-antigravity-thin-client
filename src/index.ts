@@ -307,7 +307,9 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	coordinator.setTurnBlockingWorkSummaryProvider((agySessionId) =>
 		background.turnBlockingWorkSummary(agySessionId),
 	);
-	coordinator.setPendingWorkChecker((agySessionId) => background.hasPendingWork(agySessionId));
+	coordinator.setPendingWorkChecker((agySessionId, options) =>
+		background.hasPendingWork(agySessionId, options),
+	);
 	coordinator.setTurnEndedListener((agySessionId) => background.noteTurnEnded(agySessionId));
 	pi.registerEntryRenderer(AUTONOMOUS_ENTRY_TYPE, (entry, options, theme) => {
 		if (!isAutonomousEntryData(entry.data)) return undefined;

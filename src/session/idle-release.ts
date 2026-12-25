@@ -1,5 +1,6 @@
 /**
- * Fork: stops the agy process of a Pi session that has been quiet for a while.
+ * Fork: stops the agy process of a Pi session that has been quiet for a while, or recycles an
+ * anchored idle worker process between turns when its RSS or uptime exceeds configured bounds.
  *
  * Every `agy acp` process keeps the sign-ins of Antigravity's MCP servers in memory. Servers
  * that rotate refresh tokens revoke the whole sign-in when an outdated refresh token comes
@@ -7,12 +8,126 @@
  * the next prompt reads the current sign-in instead. The conversation continues through its turn
  * anchor (`session/resume`), as after a Pi restart.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { AgyActivityWatcher, type PendingWorkOptions } from "../background/activity-watcher.ts";
 import { type BridgeConfig, resolveAgyAppDataDir } from "../config.ts";
 
 /** How often the idle check runs. */
 export const IDLE_RELEASE_SWEEP_MS = 60_000;
+
+/** Default staleness TTL (2 hours) for silent running turns and silent working subagents. */
+export const DEFAULT_STALE_SILENT_WORK_MS = 2 * 60 * 60 * 1000;
+
+const PENDING_WORK_CACHE_MAX = 64;
+
+interface PendingWorkCacheEntry {
+	signature: string;
+	result: boolean;
+	validUntilMs: number;
+	childIds: string[];
+}
+
+const pendingWorkCache = new Map<string, PendingWorkCacheEntry>();
+
+/** Clears the mtime-keyed cache used by `agyHasPendingWork` (mainly for tests). */
+export function clearAgyPendingWorkCache(): void {
+	pendingWorkCache.clear();
+}
+
+function statToken(targetPath: string): string {
+	try {
+		const st = fs.statSync(targetPath, { bigint: true });
+		return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+	} catch {
+		return "-";
+	}
+}
+
+function computeSystemDirSignature(systemDir: string, childIds: readonly string[]): string {
+	const parts = [
+		statToken(path.join(systemDir, "logs")),
+		statToken(path.join(systemDir, "logs", "transcript.jsonl")),
+		statToken(path.join(systemDir, "logs", "transcript_full.jsonl")),
+		statToken(path.join(systemDir, "messages")),
+		statToken(path.join(systemDir, "subagents")),
+		statToken(path.join(systemDir, "swarm", "members.json")),
+	];
+	const brainDir = path.dirname(path.dirname(systemDir));
+	for (const childId of childIds) {
+		const childSys = path.join(brainDir, childId, ".system_generated");
+		parts.push(
+			childId,
+			statToken(path.join(childSys, "logs")),
+			statToken(path.join(childSys, "logs", "transcript.jsonl")),
+			statToken(path.join(childSys, "logs", "transcript_full.jsonl")),
+			statToken(path.join(childSys, "messages")),
+		);
+	}
+	return parts.join("|");
+}
+
+function parseVmRssBytesFromProcStatus(statusText: string): number | undefined {
+	const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(statusText);
+	if (!match) return undefined;
+	const kb = Number(match[1]);
+	return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : undefined;
+}
+
+function readSingleProcessVmRssBytes(pid: number): number | undefined {
+	try {
+		const statusText = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+		return parseVmRssBytesFromProcStatus(statusText);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Reads total Linux `VmRSS` in bytes for `rootPid` and any non-zombie processes in its
+ * process group (`pgrp === rootPid`) or direct children (`ppid === rootPid`).
+ * Returns `undefined` on non-Linux platforms or when `/proc/<rootPid>/status` is unavailable.
+ */
+export function readProcessGroupRssBytes(rootPid: number): number | undefined {
+	if (process.platform !== "linux" || !Number.isInteger(rootPid) || rootPid <= 0) {
+		return undefined;
+	}
+	const rootRss = readSingleProcessVmRssBytes(rootPid);
+	if (rootRss === undefined) {
+		return undefined;
+	}
+	let totalBytes = rootRss;
+	let procEntries: string[];
+	try {
+		procEntries = fs.readdirSync("/proc");
+	} catch {
+		return totalBytes;
+	}
+	for (const name of procEntries) {
+		if (!/^\d+$/.test(name)) continue;
+		const pid = Number(name);
+		if (pid === rootPid) continue;
+		try {
+			const statLine = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			const rparen = statLine.lastIndexOf(")");
+			if (rparen === -1) continue;
+			const fields = statLine.slice(rparen + 2).split(" ");
+			const state = fields[0];
+			if (state === "Z") continue;
+			const ppid = Number(fields[1]);
+			const pgrp = Number(fields[2]);
+			if (pgrp === rootPid || ppid === rootPid) {
+				const childRss = readSingleProcessVmRssBytes(pid);
+				if (childRss !== undefined) {
+					totalBytes += childRss;
+				}
+			}
+		} catch {
+			// Process exited between readdirSync and readFileSync; ignore.
+		}
+	}
+	return totalBytes;
+}
 
 export interface AgyPendingWorkCheckOptions extends PendingWorkOptions {
 	/** Fallback value when reading `.system_generated/` throws (default `true`, safe for idle release). */
@@ -23,6 +138,9 @@ export interface AgyPendingWorkCheckOptions extends PendingWorkOptions {
  * True while agy still works in this conversation without a prompt from Pi: an unfinished
  * background command, timer or cron task, a turn it takes on its own, or a working subagent or
  * swarm member. Stopping the process would end that work. Read errors default to `true`.
+ *
+ * Results are cached by `.system_generated/logs` (and sibling activity directory) mtime/size
+ * so idle sweeps do not repeatedly re-read multi-megabyte transcripts when nothing changed.
  */
 export function agyHasPendingWork(
 	config: BridgeConfig,
@@ -30,14 +148,62 @@ export function agyHasPendingWork(
 	options: AgyPendingWorkCheckOptions = {},
 ): boolean {
 	try {
+		const systemDir = path.join(
+			resolveAgyAppDataDir(config),
+			"brain",
+			agySessionId,
+			".system_generated",
+		);
+		const includeDaemons = options.includeDaemons ?? true;
+		const includeParkedSwarm = options.includeParkedSwarm ?? true;
+		const includeRunningTurns = options.includeRunningTurns ?? true;
+		const staleSilentMs =
+			typeof options.staleSilentMs === "number" && options.staleSilentMs > 0
+				? options.staleSilentMs
+				: 0;
+		const nowMs = options.nowMs ?? Date.now();
+		const cacheKey = `${systemDir}|${includeDaemons ? 1 : 0}|${includeParkedSwarm ? 1 : 0}|${includeRunningTurns ? 1 : 0}|${staleSilentMs}`;
+
+		const cached = pendingWorkCache.get(cacheKey);
+		if (cached && nowMs < cached.validUntilMs) {
+			const currentSig = computeSystemDirSignature(systemDir, cached.childIds);
+			if (currentSig === cached.signature) {
+				// Refresh LRU order.
+				pendingWorkCache.delete(cacheKey);
+				pendingWorkCache.set(cacheKey, cached);
+				return cached.result;
+			}
+		}
+
 		const watcher = new AgyActivityWatcher({
 			agySessionId,
-			systemDir: path.join(resolveAgyAppDataDir(config), "brain", agySessionId, ".system_generated"),
+			systemDir,
 			isAlive: () => true,
 			onSnapshot: () => {},
 			onTurnFinished: () => {},
+			preferShortTranscript: true,
 		});
-		return watcher.hasPendingWork(options);
+		const inspected = watcher.inspectPendingWork({
+			includeDaemons,
+			includeParkedSwarm,
+			includeRunningTurns,
+			staleSilentMs,
+			nowMs,
+		});
+		const signature = computeSystemDirSignature(systemDir, inspected.childIds);
+		if (pendingWorkCache.size >= PENDING_WORK_CACHE_MAX) {
+			const oldestKey = pendingWorkCache.keys().next().value;
+			if (oldestKey !== undefined) {
+				pendingWorkCache.delete(oldestKey);
+			}
+		}
+		pendingWorkCache.set(cacheKey, {
+			signature,
+			result: inspected.pending,
+			validUntilMs: inspected.validUntilMs,
+			childIds: inspected.childIds,
+		});
+		return inspected.pending;
 	} catch {
 		return options.onReadError ?? true;
 	}

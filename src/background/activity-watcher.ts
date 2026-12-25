@@ -48,12 +48,14 @@ class TranscriptReader {
 	private partialLine = "";
 	private decoder = new StringDecoder("utf8");
 	private readonly logsDir: string;
+	private readonly preferShort: boolean;
 	private file: string | undefined;
 	private _version = 0;
 
 	/** `logsDir`: `<conversation>/.system_generated/logs` */
-	constructor(logsDir: string) {
+	constructor(logsDir: string, options: { preferShort?: boolean } = {}) {
 		this.logsDir = logsDir;
+		this.preferShort = options.preferShort ?? false;
 	}
 
 	get usingFullTranscript(): boolean {
@@ -67,6 +69,16 @@ class TranscriptReader {
 	private selectFile(): { file: string; size: number } | undefined {
 		const fullFile = path.join(this.logsDir, "transcript_full.jsonl");
 		const shortFile = path.join(this.logsDir, "transcript.jsonl");
+		if (this.preferShort) {
+			try {
+				const shortSize = fs.statSync(shortFile).size;
+				if (shortSize > 0) {
+					return { file: shortFile, size: shortSize };
+				}
+			} catch {
+				// Short transcript does not exist yet.
+			}
+		}
 		let fullSize: number | undefined;
 		try {
 			fullSize = fs.statSync(fullFile).size;
@@ -192,6 +204,13 @@ export interface PendingWorkOptions {
 	includeParkedSwarm?: boolean;
 	/** Include autonomous turns still in progress (default `true`, safe for idle release). */
 	includeRunningTurns?: boolean;
+	/**
+	 * Optional staleness TTL (ms) for silent running autonomous turns and silent working
+	 * subagents or swarm workers. Never applied to daemon tasks or parked swarm workers.
+	 */
+	staleSilentMs?: number;
+	/** Optional clock override (ms) used when evaluating `staleSilentMs`. */
+	nowMs?: number;
 }
 
 export interface ActivityWatcherOptions {
@@ -209,6 +228,8 @@ export interface ActivityWatcherOptions {
 	overStep?: number;
 	/** Turns already recorded in the Pi session (by start step). */
 	alreadyRecorded?: (startStep: number) => boolean;
+	/** Prefer compact `transcript.jsonl` when non-empty (used by pending-work probes). */
+	preferShortTranscript?: boolean;
 	pollMs?: number;
 	now?: () => number;
 }
@@ -267,7 +288,9 @@ export class AgyActivityWatcher {
 		this.options = options;
 		this.agySessionId = options.agySessionId;
 		this.overStep = options.overStep ?? -1;
-		this.transcript = new TranscriptReader(path.join(options.systemDir, "logs"));
+		this.transcript = new TranscriptReader(path.join(options.systemDir, "logs"), {
+			preferShort: options.preferShortTranscript,
+		});
 	}
 
 	start(): void {
@@ -341,7 +364,10 @@ export class AgyActivityWatcher {
 		const brainDir = path.dirname(path.dirname(this.options.systemDir));
 		let reader = this.childReaders.get(conversationId);
 		if (!reader) {
-			reader = new TranscriptReader(path.join(brainDir, conversationId, ".system_generated", "logs"));
+			reader = new TranscriptReader(
+				path.join(brainDir, conversationId, ".system_generated", "logs"),
+				{ preferShort: true },
+			);
 			this.childReaders.set(conversationId, reader);
 		}
 		let messages = this.childMessages.get(conversationId);
@@ -516,35 +542,114 @@ export class AgyActivityWatcher {
 		return true;
 	}
 
+	private latestActivityAtMsForTurn(turn: AutonomousTurn): number | undefined {
+		let latest = turn.endedAtMs ?? turn.startedAtMs;
+		for (const step of this.transcript.steps.values()) {
+			if (step.index < turn.startStep) continue;
+			if (turn.endStep !== undefined && step.index > turn.endStep) continue;
+			if (step.createdAtMs !== undefined && (latest === undefined || step.createdAtMs > latest)) {
+				latest = step.createdAtMs;
+			}
+		}
+		return latest;
+	}
+
+	/**
+	 * Evaluates whether agy has unfinished background work and returns the timestamp until which
+	 * the result remains valid (for `staleSilentMs` expiry) along with observed child session IDs.
+	 */
+	inspectPendingWork(options: PendingWorkOptions = {}): {
+		pending: boolean;
+		validUntilMs: number;
+		childIds: string[];
+	} {
+		const includeDaemons = options.includeDaemons ?? true;
+		const includeParkedSwarm = options.includeParkedSwarm ?? true;
+		const includeRunningTurns = options.includeRunningTurns ?? true;
+		const staleSilentMs =
+			typeof options.staleSilentMs === "number" && options.staleSilentMs > 0
+				? options.staleSilentMs
+				: 0;
+		const nowMs = options.nowMs ?? this.options.now?.() ?? Date.now();
+		const observedChildIds = new Set<string>();
+
+		const activity = this.refresh();
+		if (activity.tasks.some((task) => !task.finished && (includeDaemons || !task.daemon))) {
+			return { pending: true, validUntilMs: Number.POSITIVE_INFINITY, childIds: [] };
+		}
+
+		let silentPending = false;
+		let silentValidUntilMs = 0;
+		const recordSilentActivity = (lastAtMs: number | undefined): boolean => {
+			if (staleSilentMs <= 0 || lastAtMs === undefined) {
+				silentPending = true;
+				silentValidUntilMs = Number.POSITIVE_INFINITY;
+				return true;
+			}
+			const expiresAtMs = lastAtMs + staleSilentMs;
+			if (nowMs < expiresAtMs) {
+				silentPending = true;
+				if (expiresAtMs > silentValidUntilMs) {
+					silentValidUntilMs = expiresAtMs;
+				}
+				return true;
+			}
+			return false;
+		};
+
+		if (includeRunningTurns) {
+			for (const turn of activity.turns) {
+				if (turn.state !== "running") continue;
+				recordSilentActivity(this.latestActivityAtMsForTurn(turn));
+			}
+		}
+
+		const swarmRecords = this.readSwarmMemberRecords();
+		for (const record of swarmRecords) observedChildIds.add(record.conversationId);
+		const swarmMembers = this.deriveSwarmMembers(swarmRecords);
+		for (const member of swarmMembers) {
+			if (includeParkedSwarm && member.state === "parked") {
+				return {
+					pending: true,
+					validUntilMs: Number.POSITIVE_INFINITY,
+					childIds: Array.from(observedChildIds),
+				};
+			}
+			if (member.state === "working") {
+				recordSilentActivity(member.lastAtMs ?? member.startedAtMs);
+			}
+		}
+
+		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
+		for (const status of this.subagents(true)) {
+			observedChildIds.add(status.conversationId);
+			if (swarmConversationIds.has(status.conversationId)) continue;
+			if (status.state === "working") {
+				recordSilentActivity(status.lastAtMs ?? status.startedAtMs);
+			}
+		}
+
+		if (silentPending) {
+			return {
+				pending: true,
+				validUntilMs: silentValidUntilMs,
+				childIds: Array.from(observedChildIds),
+			};
+		}
+		return {
+			pending: false,
+			validUntilMs: Number.POSITIVE_INFINITY,
+			childIds: Array.from(observedChildIds),
+		};
+	}
+
 	/**
 	 * True while agy has unfinished background work in this conversation: an unfinished
 	 * background command, timer or cron task, a running autonomous turn, or a working
 	 * subagent or active swarm member.
 	 */
 	hasPendingWork(options: PendingWorkOptions = {}): boolean {
-		const includeDaemons = options.includeDaemons ?? true;
-		const includeParkedSwarm = options.includeParkedSwarm ?? true;
-		const includeRunningTurns = options.includeRunningTurns ?? true;
-		const activity = this.refresh();
-		if (activity.tasks.some((task) => !task.finished && (includeDaemons || !task.daemon))) {
-			return true;
-		}
-		if (includeRunningTurns && activity.turns.some((turn) => turn.state === "running")) {
-			return true;
-		}
-		const swarmRecords = this.readSwarmMemberRecords();
-		const swarmMembers = this.deriveSwarmMembers(swarmRecords);
-		if (
-			swarmMembers.some(
-				(member) => member.state === "working" || (includeParkedSwarm && member.state === "parked"),
-			)
-		) {
-			return true;
-		}
-		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
-		return this.subagents(true).some(
-			(status) => !swarmConversationIds.has(status.conversationId) && status.state === "working",
-		);
+		return this.inspectPendingWork(options).pending;
 	}
 
 	/**

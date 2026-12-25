@@ -63,7 +63,10 @@ import {
 	resolvePiAgentDir,
 	type ToolMode,
 } from "../config.ts";
-import { AgyActivityWatcher } from "../background/activity-watcher.ts";
+import {
+	AgyActivityWatcher,
+	type PendingWorkOptions,
+} from "../background/activity-watcher.ts";
 import {
 	DEFAULT_BACKGROUND_WAIT_STATUS_DELAY_MS,
 	formatBackgroundWaitLabel,
@@ -127,7 +130,11 @@ import {
 	type PiSteeringMode,
 	type QueuedSteer,
 } from "./early-steer.ts";
-import { agyHasPendingWork } from "./idle-release.ts";
+import {
+	agyHasPendingWork,
+	DEFAULT_STALE_SILENT_WORK_MS,
+	readProcessGroupRssBytes,
+} from "./idle-release.ts";
 import {
 	buildDetachedToolResultBlocks,
 	buildFreshReplayPlan,
@@ -505,7 +512,10 @@ export class TurnCoordinator {
 	private turnBlockingWorkSummaryProvider?: (
 		agySessionId: string,
 	) => TurnBlockingWorkSummary | undefined;
-	private pendingWorkChecker?: (agySessionId: string) => boolean | undefined;
+	private pendingWorkChecker?: (
+		agySessionId: string,
+		options?: PendingWorkOptions,
+	) => boolean | undefined;
 	private turnEndedListener?: (agySessionId: string) => void;
 	private readonly turnWaitStatus: TurnWaitStatusPresenter;
 	private promptInactivityTimeoutMs = DEFAULT_PROMPT_INACTIVITY_TIMEOUT_MS;
@@ -657,7 +667,7 @@ export class TurnCoordinator {
 	 * release reuses the open transcript reader instead of re-reading from byte 0 every sweep.
 	 */
 	setPendingWorkChecker(
-		checker: ((agySessionId: string) => boolean | undefined) | undefined,
+		checker: ((agySessionId: string, options?: PendingWorkOptions) => boolean | undefined) | undefined,
 	): void {
 		this.pendingWorkChecker = checker;
 	}
@@ -1145,7 +1155,13 @@ export class TurnCoordinator {
 		}
 
 		const settled = await this.waitForInFlightPrompt(ledger, 1_500);
-		if (!settled || ledger.initialReplayPending || ledger.activePump || ledger.parkedCalls.size > 0) {
+		if (
+			this.ledgers.get(key) !== ledger ||
+			!settled ||
+			ledger.initialReplayPending ||
+			ledger.activePump ||
+			ledger.parkedCalls.size > 0
+		) {
 			return;
 		}
 
@@ -1153,6 +1169,9 @@ export class TurnCoordinator {
 		ledger.lastPromptStartStepIdx = undefined;
 
 		const dbCheckpoint = await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId);
+		if (this.ledgers.get(key) !== ledger) {
+			return;
+		}
 		if (isFailedOrAbortedTurn) {
 			if (!dbCheckpoint || promptStartStepIdx === undefined) {
 				return;
@@ -1162,11 +1181,16 @@ export class TurnCoordinator {
 				ledger.agySessionId,
 				promptStartStepIdx + 1,
 			);
-			if (recordedPrompts === undefined || recordedPrompts <= 0) {
+			if (this.ledgers.get(key) !== ledger || recordedPrompts === undefined || recordedPrompts <= 0) {
 				return;
 			}
 		}
-		if (ledger.activePump || ledger.parkedCalls.size > 0 || ledger.inFlightPrompt) {
+		if (
+			this.ledgers.get(key) !== ledger ||
+			ledger.activePump ||
+			ledger.parkedCalls.size > 0 ||
+			ledger.inFlightPrompt
+		) {
 			return;
 		}
 
@@ -1197,27 +1221,71 @@ export class TurnCoordinator {
 			ledger.anchoredTranscriptDigest = anchor.transcriptDigest;
 		} catch {
 			// 非持久化模式或只读上下文下忽略
+			return;
 		}
+
+		if (
+			this.shouldRecycleConnection(
+				ledger.conn,
+				Date.now(),
+				this.currentConfig.recycleWorkerRssMb,
+				this.currentConfig.recycleWorkerMaxAgeHours,
+				readProcessGroupRssBytes,
+			)
+		) {
+			await this.releaseIdleAgyProcesses({ idleMs: Number.POSITIVE_INFINITY });
+		}
+	}
+
+	private shouldRecycleConnection(
+		conn: AcpClientConnection,
+		nowMs: number,
+		recycleRssMb: number,
+		recycleMaxAgeHours: number,
+		readRssBytes: (pid: number) => number | undefined,
+	): boolean {
+		if (!conn.isAlive) return false;
+		if (recycleMaxAgeHours > 0 && nowMs - conn.startedAtMs >= recycleMaxAgeHours * 60 * 60 * 1000) {
+			return true;
+		}
+		if (recycleRssMb > 0 && conn.pid !== undefined) {
+			const rssBytes = readRssBytes(conn.pid);
+			if (rssBytes !== undefined && rssBytes > recycleRssMb * 1024 * 1024) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
 	 * Fork (idle-release.ts): stops the agy processes whose Pi sessions have been quiet for
-	 * `idleMs`. A session qualifies only between turns, with its last turn anchored, and while agy
-	 * has no background work in it; the next typed prompt continues it with `session/resume`.
-	 * Returns how many processes stopped.
+	 * `idleMs`, or recycles anchored idle workers whose process-group RSS or uptime exceeds
+	 * configured limits. A session qualifies only between turns, with its last turn anchored,
+	 * and while agy has no active background work in it; the next typed prompt continues it with
+	 * `session/resume`. Returns how many processes stopped.
 	 */
 	async releaseIdleAgyProcesses(options: {
 		idleMs: number;
 		nowMs?: number;
 		hasPendingWork?: (agySessionId: string) => boolean;
+		readProcessRssBytes?: (pid: number) => number | undefined;
+		recycleRssMb?: number;
+		recycleMaxAgeHours?: number;
+		staleSilentMs?: number;
 	}): Promise<number> {
 		const nowMs = options.nowMs ?? Date.now();
+		const staleSilentMs = options.staleSilentMs ?? DEFAULT_STALE_SILENT_WORK_MS;
+		const recycleRssMb = options.recycleRssMb ?? this.currentConfig.recycleWorkerRssMb;
+		const recycleMaxAgeHours =
+			options.recycleMaxAgeHours ?? this.currentConfig.recycleWorkerMaxAgeHours;
+		const readRssBytes = options.readProcessRssBytes ?? readProcessGroupRssBytes;
+		const pendingOpts: PendingWorkOptions = { staleSilentMs, nowMs };
 		const hasPendingWork =
 			options.hasPendingWork ??
 			((id: string) => {
-				const fromController = this.pendingWorkChecker?.(id);
+				const fromController = this.pendingWorkChecker?.(id, pendingOpts);
 				if (fromController !== undefined) return fromController;
-				return agyHasPendingWork(this.currentConfig, id);
+				return agyHasPendingWork(this.currentConfig, id, pendingOpts);
 			});
 		const busy = () =>
 			this.activeStreamSteps > 0 || this.activeDialogDepth > 0 || this.auxUpdateListeners.size > 0;
@@ -1229,30 +1297,53 @@ export class TurnCoordinator {
 			list.push(ledger);
 			byConn.set(ledger.conn, list);
 		}
+		const recycledConns = new Set<AcpClientConnection>();
 		for (const [conn, ledgers] of byConn) {
 			if (!conn.isAlive) continue;
-			const quiet = ledgers.every(
+			const allAnchoredAndIdle = ledgers.every(
 				(ledger) =>
 					!ledger.activePump &&
 					ledger.parkedCalls.size === 0 &&
 					!ledger.inFlightPrompt &&
 					!ledger.initialReplayPending &&
 					ledger.anchoredTranscriptDigest !== undefined &&
-					ledger.anchoredTranscriptDigest === ledger.syncedTranscriptDigest &&
-					nowMs - ledger.lastActivityAtMs >= options.idleMs &&
-					!hasPendingWork(ledger.agySessionId),
+					ledger.anchoredTranscriptDigest === ledger.syncedTranscriptDigest,
 			);
-			if (!quiet) continue;
+			if (!allAnchoredAndIdle) continue;
+			const quietForIdle = ledgers.every(
+				(ledger) => nowMs - ledger.lastActivityAtMs >= options.idleMs,
+			);
+			const recycleDue =
+				!quietForIdle &&
+				this.shouldRecycleConnection(conn, nowMs, recycleRssMb, recycleMaxAgeHours, readRssBytes);
+			if (!quietForIdle && !recycleDue) continue;
+			if (ledgers.some((ledger) => hasPendingWork(ledger.agySessionId))) continue;
+
 			for (const ledger of ledgers) {
 				if (busy() || this.ledgers.get(ledger.piSessionKey) !== ledger) continue;
 				await this.teardownLedger(ledger);
+			}
+			if (recycleDue) {
+				recycledConns.add(conn);
 			}
 		}
 
 		if (busy()) return 0;
 		const inUse = new Set<AcpClientConnection>();
 		for (const ledger of this.ledgers.values()) inUse.add(ledger.conn);
-		return this.processManager.releaseIdle((conn) => inUse.has(conn), options.idleMs, nowMs);
+		let stopped = 0;
+		for (const conn of recycledConns) {
+			if (!inUse.has(conn) && !conn.hasOpenWork && conn.isAlive) {
+				await this.processManager.evict(conn);
+				stopped++;
+			}
+		}
+		stopped += await this.processManager.releaseIdle(
+			(conn) => inUse.has(conn),
+			options.idleMs,
+			nowMs,
+		);
+		return stopped;
 	}
 
 	/** 供 `/agy sessions` 浏览导入后直接建立内存与分支锚点绑定 */
