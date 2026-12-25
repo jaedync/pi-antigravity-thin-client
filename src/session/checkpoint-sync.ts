@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { CustomEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
@@ -155,33 +156,16 @@ export function findBranchAnchorForHistory(options: {
 	return { kind: "none" };
 }
 
-type NodeSqliteModule = typeof import("node:sqlite");
-let cachedSqliteMod: NodeSqliteModule | null | undefined;
-
-async function loadNodeSqlite(): Promise<NodeSqliteModule | undefined> {
-	if (cachedSqliteMod !== undefined) {
-		return cachedSqliteMod ?? undefined;
-	}
-	try {
-		cachedSqliteMod = await import("node:sqlite");
-		return cachedSqliteMod;
-	} catch {
-		cachedSqliteMod = null;
-		return undefined;
-	}
-}
-
 /** 打开 SQLite 连接并设置 `busy_timeout`，缓解 Windows WAL 并发读写下的瞬时 `SQLITE_BUSY` 锁冲突 */
 function openSqliteWithTimeout(
-	sqlite: NodeSqliteModule,
 	dbPath: string,
 	readOnly: boolean,
 	busyTimeoutMs = 1_500,
-): import("node:sqlite").DatabaseSync {
+): DatabaseSync {
 	if (readOnly) {
-		return openSqliteReadOnly(sqlite, dbPath, busyTimeoutMs);
+		return openSqliteReadOnly({ DatabaseSync }, dbPath, busyTimeoutMs);
 	}
-	const db = new sqlite.DatabaseSync(dbPath);
+	const db = new DatabaseSync(dbPath);
 	try {
 		db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`);
 	} catch {
@@ -229,12 +213,10 @@ export async function hasIncompleteSqliteConversationSchema(
 	agySessionId: string,
 ): Promise<boolean> {
 	if (!hasLocalConversationDb(config, agySessionId)) return false;
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return false;
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, true, 0);
+		db = openSqliteWithTimeout(dbPath, true, 0);
 		return !verifyRequiredTables(db);
 	} catch {
 		return false;
@@ -299,22 +281,6 @@ export interface SqliteUpstreamQueryResult {
 	maxGenIdx: number;
 }
 
-function readProtobufVarint(buf: Uint8Array, offset: number): [number, number] | undefined {
-	let result = 0;
-	let shift = 0;
-	let pos = offset;
-	while (pos < buf.length) {
-		const byte = buf[pos++];
-		result += (byte & 0x7f) * 2 ** shift;
-		if ((byte & 0x80) === 0) {
-			return [result, pos];
-		}
-		shift += 7;
-		if (shift > 53) return undefined;
-	}
-	return undefined;
-}
-
 /**
  * 解析 AGY `steps.metadata`（`step_type = 15` 即 `PLANNER_RESPONSE`）字段 9 中的上游 API 真实单步 Token 明细。
  * 体积仅约 390 字节，在 Gemini 与 Claude 模型上均统一编码：
@@ -329,78 +295,31 @@ export function parseStepMetadataGenerationUsage(
 	metadata: Uint8Array,
 	stepIdx: number,
 ): SqliteGenerationUsage | undefined {
-	let pos = 0;
-	while (pos < metadata.length) {
-		const tagRes = readProtobufVarint(metadata, pos);
-		if (!tagRes) return undefined;
-		const [tag, nextPos] = tagRes;
-		pos = nextPos;
-		const fieldNo = Math.floor(tag / 8);
-		const wireType = tag & 7;
-		if (fieldNo <= 0) return undefined;
-
-		if (wireType === 0) {
-			const valRes = readProtobufVarint(metadata, pos);
-			if (!valRes) return undefined;
-			pos = valRes[1];
-		} else if (wireType === 2) {
-			const lenRes = readProtobufVarint(metadata, pos);
-			if (!lenRes) return undefined;
-			const [len, subStart] = lenRes;
-			const subEnd = subStart + len;
-			if (subEnd > metadata.length) return undefined;
-			if (fieldNo === 9) {
-				const sub = metadata.subarray(subStart, subEnd);
-				let k = 0;
-				const fields = new Map<number, number>();
-				while (k < sub.length) {
-					const innerTag = readProtobufVarint(sub, k);
-					if (!innerTag) break;
-					k = innerTag[1];
-					const innerFn = Math.floor(innerTag[0] / 8);
-					const innerWt = innerTag[0] & 7;
-					if (innerWt === 0) {
-						const v = readProtobufVarint(sub, k);
-						if (!v) break;
-						k = v[1];
-						fields.set(innerFn, v[0]);
-					} else if (innerWt === 2) {
-						const l = readProtobufVarint(sub, k);
-						if (!l || l[1] + l[0] > sub.length) break;
-						k = l[1] + l[0];
-					} else if (innerWt === 5) {
-						k += 4;
-					} else if (innerWt === 1) {
-						k += 8;
-					} else {
-						break;
-					}
-				}
-				const inputTokens = fields.get(2) ?? 0;
-				const rawOutput = fields.get(3) ?? 0;
-				const cacheWriteTokens = fields.get(4) ?? 0;
-				const cacheReadTokens = fields.get(5) ?? 0;
-				const thoughtTokens = fields.get(9);
-				const responseTokens = fields.get(10);
-				const splitOutput = (thoughtTokens ?? 0) + (responseTokens ?? 0);
-				if (inputTokens + rawOutput + cacheWriteTokens + cacheReadTokens + splitOutput > 0) {
-					return {
-						stepIdx,
-						inputTokens,
-						outputTokens: Math.max(rawOutput, splitOutput),
-						cacheWriteTokens,
-						cacheReadTokens,
-						thoughtTokens,
-					};
-				}
+	const topFields = parseRawProtobufFields(metadata);
+	for (const top of topFields) {
+		if (top.field !== 9 || top.wire !== 2 || !top.sub) continue;
+		const fields = new Map<number, number>();
+		for (const inner of parseRawProtobufFields(top.sub)) {
+			if (inner.wire === 0 && inner.val !== undefined) {
+				fields.set(inner.field, inner.val);
 			}
-			pos = subEnd;
-		} else if (wireType === 5) {
-			pos += 4;
-		} else if (wireType === 1) {
-			pos += 8;
-		} else {
-			return undefined;
+		}
+		const inputTokens = fields.get(2) ?? 0;
+		const rawOutput = fields.get(3) ?? 0;
+		const cacheWriteTokens = fields.get(4) ?? 0;
+		const cacheReadTokens = fields.get(5) ?? 0;
+		const thoughtTokens = fields.get(9);
+		const responseTokens = fields.get(10);
+		const splitOutput = (thoughtTokens ?? 0) + (responseTokens ?? 0);
+		if (inputTokens + rawOutput + cacheWriteTokens + cacheReadTokens + splitOutput > 0) {
+			return {
+				stepIdx,
+				inputTokens,
+				outputTokens: Math.max(rawOutput, splitOutput),
+				cacheWriteTokens,
+				cacheReadTokens,
+				thoughtTokens,
+			};
 		}
 	}
 	return undefined;
@@ -411,64 +330,16 @@ export function parseStepMetadataGenerationUsage(
  * 在 Gemini 与 Claude 模型上均统一编码，用于在单次生成拆出多个顺序工具步时按整数守恒分摊 Token，避免后续子步出现 0 提示词导致 UI 缓存命中率消失。
  */
 export function parseStepPayloadPlannedToolCount(stepPayload: Uint8Array): number {
-	let pos = 0;
-	while (pos < stepPayload.length) {
-		const tagRes = readProtobufVarint(stepPayload, pos);
-		if (!tagRes) return 0;
-		pos = tagRes[1];
-		const fieldNo = Math.floor(tagRes[0] / 8);
-		const wireType = tagRes[0] & 7;
-		if (fieldNo <= 0) return 0;
-
-		if (wireType === 0) {
-			const v = readProtobufVarint(stepPayload, pos);
-			if (!v) return 0;
-			pos = v[1];
-		} else if (wireType === 2) {
-			const lenRes = readProtobufVarint(stepPayload, pos);
-			if (!lenRes) return 0;
-			const [len, subStart] = lenRes;
-			const subEnd = subStart + len;
-			if (subEnd > stepPayload.length) return 0;
-			if (fieldNo === 20) {
-				const sub = stepPayload.subarray(subStart, subEnd);
-				let k = 0;
-				let count = 0;
-				while (k < sub.length) {
-					const innerTag = readProtobufVarint(sub, k);
-					if (!innerTag) break;
-					k = innerTag[1];
-					const innerFn = Math.floor(innerTag[0] / 8);
-					const innerWt = innerTag[0] & 7;
-					if (innerWt === 0) {
-						const v = readProtobufVarint(sub, k);
-						if (!v) break;
-						k = v[1];
-					} else if (innerWt === 2) {
-						const l = readProtobufVarint(sub, k);
-						if (!l || l[1] + l[0] > sub.length) break;
-						if (innerFn === 7) {
-							count++;
-						}
-						k = l[1] + l[0];
-					} else if (innerWt === 5) {
-						k += 4;
-					} else if (innerWt === 1) {
-						k += 8;
-					} else {
-						break;
-					}
-				}
-				return count;
+	const topFields = parseRawProtobufFields(stepPayload);
+	for (const top of topFields) {
+		if (top.field !== 20 || top.wire !== 2 || !top.sub) continue;
+		let count = 0;
+		for (const inner of parseRawProtobufFields(top.sub)) {
+			if (inner.field === 7 && inner.wire === 2 && inner.sub !== undefined) {
+				count++;
 			}
-			pos = subEnd;
-		} else if (wireType === 5) {
-			pos += 4;
-		} else if (wireType === 1) {
-			pos += 8;
-		} else {
-			return 0;
 		}
+		return count;
 	}
 	return 0;
 }
@@ -481,12 +352,10 @@ export async function readCurrentSqliteWatermarks(
 	if (!agySessionId) return { maxStepIdx: -1, maxGenIdx: -1 };
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return { maxStepIdx: -1, maxGenIdx: -1 };
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return { maxStepIdx: -1, maxGenIdx: -1 };
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, true);
+		db = openSqliteWithTimeout(dbPath, true);
 		const row = db
 			.prepare(
 				"SELECT (SELECT COALESCE(MAX(idx), -1) FROM steps) AS maxStepIdx, (SELECT COALESCE(MAX(idx), -1) FROM gen_metadata) AS maxGenIdx",
@@ -574,13 +443,11 @@ export async function readSqliteStepTelemetry(
 	if (!agySessionId) return {};
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return {};
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return {};
 
 	const probeOnce = (): SqliteStepTelemetryResult => {
-		let db: import("node:sqlite").DatabaseSync | undefined;
+		let db: DatabaseSync | undefined;
 		try {
-			db = openSqliteWithTimeout(sqlite, dbPath, true);
+			db = openSqliteWithTimeout(dbPath, true);
 			const latestGen = readLatestGenerationUsageFromDb(
 				db,
 				options.afterStepIdx,
@@ -626,12 +493,10 @@ export async function readCurrentMaxSqliteStepIdx(
 	if (!agySessionId) return -1;
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return -1;
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return -1;
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, true);
+		db = openSqliteWithTimeout(dbPath, true);
 		const row = db
 			.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps")
 			.get() as { maxIdx: number } | undefined;
@@ -659,12 +524,10 @@ export async function readSqliteGenerationUsagesSince(
 	if (!agySessionId) return [];
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return [];
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return [];
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, true);
+		db = openSqliteWithTimeout(dbPath, true);
 		const rows = db
 			.prepare(
 				"SELECT idx, metadata, step_payload FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx ASC",
@@ -733,11 +596,22 @@ interface RawProtobufField {
 	sub?: Uint8Array;
 }
 
-/** 支持完整 64 位（含负数 10 字节）varint 解析，防止 `ChatRequest` 中负整型枚举或偏移量截断扫描 */
-function readProtobufVarint64(buf: Uint8Array, offset: number): [bigint, number] | undefined {
-	let result = 0n;
-	let shift = 0n;
+/** 支持完整 64 位（含负数 10 字节）varint 解析，7 字节以内走纯数字快路径，大值回退 BigInt */
+function readProtobufVarint64(buf: Uint8Array, offset: number): [number | bigint, number] | undefined {
+	let fast = 0;
+	let factor = 1;
 	let pos = offset;
+	for (let shift = 0; shift < 49; shift += 7) {
+		if (pos >= buf.length) return undefined;
+		const byte = buf[pos++];
+		fast += (byte & 0x7f) * factor;
+		if ((byte & 0x80) === 0) {
+			return [fast, pos];
+		}
+		factor *= 128;
+	}
+	let result = BigInt(fast);
+	let shift = 49n;
 	while (pos < buf.length && shift <= 63n) {
 		const byte = buf[pos++];
 		result |= BigInt(byte & 0x7f) << shift;
@@ -755,10 +629,10 @@ function parseRawProtobufFields(buf: Uint8Array): RawProtobufField[] {
 	while (pos < buf.length) {
 		const tagRes = readProtobufVarint64(buf, pos);
 		if (!tagRes) break;
-		const [tagBig, afterTag] = tagRes;
+		const [tagRaw, afterTag] = tagRes;
 		pos = afterTag;
-		const field = Number(tagBig >> 3n);
-		const wire = Number(tagBig & 7n);
+		const field = typeof tagRaw === "number" ? Math.floor(tagRaw / 8) : Number(tagRaw >> 3n);
+		const wire = typeof tagRaw === "number" ? tagRaw & 7 : Number(tagRaw & 7n);
 		if (field <= 0) break;
 
 		if (wire === 0) {
@@ -1150,12 +1024,10 @@ export async function readCurrentMaxSqliteGenIdx(
 	if (!agySessionId) return -1;
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return -1;
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return -1;
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, true);
+		db = openSqliteWithTimeout(dbPath, true);
 		const row = db
 			.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata")
 			.get() as { maxIdx: number } | undefined;
@@ -1182,13 +1054,11 @@ export async function readSqliteUpstreamRequestsSince(
 	if (!agySessionId) return empty;
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return empty;
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return empty;
 
 	const probeOnce = (): SqliteUpstreamQueryResult => {
-		let db: import("node:sqlite").DatabaseSync | undefined;
+		let db: DatabaseSync | undefined;
 		try {
-			db = openSqliteWithTimeout(sqlite, dbPath, true, 100);
+			db = openSqliteWithTimeout(dbPath, true, 100);
 			// 先读取索引，再逐条解析，避免同时加载多条可能含有大图的请求。
 			const rows = db.prepare("SELECT idx FROM gen_metadata WHERE idx > ? ORDER BY idx").all(afterGenIdx) as { idx: number }[];
 			const selectData = db.prepare("SELECT data FROM gen_metadata WHERE idx = ?");
@@ -1253,20 +1123,15 @@ export async function waitForSqliteToolStepsSettled(
 		await sleepWithAbort(25, signal);
 		return;
 	}
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) {
-		await sleepWithAbort(25, signal);
-		return;
-	}
 
 	await sleepWithAbort(20, signal);
 	if (signal?.aborted) return;
 	const deadline = Date.now() + Math.max(20, maxWaitMs - 20);
 	while (Date.now() < deadline && !signal?.aborted) {
 		let hasRunningTool = false;
-		let db: import("node:sqlite").DatabaseSync | undefined;
+		let db: DatabaseSync | undefined;
 		try {
-			db = openSqliteWithTimeout(sqlite, dbPath, true, 200);
+			db = openSqliteWithTimeout(dbPath, true, 200);
 			const busy = db
 				.prepare(
 					"SELECT 1 AS busy FROM steps WHERE step_type != 15 AND step_type != 14 AND status IN (1, 2, 8, 9, 11) LIMIT 1",
@@ -1308,17 +1173,15 @@ export async function captureSqliteCheckpoint(
 	retryDelaysMs: readonly number[] = [25, 50],
 ): Promise<SqliteDbCheckpoint | undefined> {
 	if (!agySessionId) return undefined;
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return undefined;
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 
 	const captureOnce = (): SqliteDbCheckpoint | undefined => {
 		if (!fs.existsSync(dbPath)) {
 			return undefined;
 		}
-		let db: import("node:sqlite").DatabaseSync | undefined;
+		let db: DatabaseSync | undefined;
 		try {
-			db = openSqliteWithTimeout(sqlite, dbPath, true);
+			db = openSqliteWithTimeout(dbPath, true);
 			if (!verifyRequiredTables(db)) {
 				return undefined;
 			}
@@ -1368,16 +1231,13 @@ export async function forkSqliteConversationAtCheckpoint(
 		return undefined;
 	}
 
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return undefined;
-
 	const forkedSessionId = crypto.randomUUID();
 	const targetDbPath = path.join(convDir, `${forkedSessionId}.db`);
 	const escapedTarget = targetDbPath.replace(/'/g, "''");
 
-	let srcDb: import("node:sqlite").DatabaseSync | undefined;
+	let srcDb: DatabaseSync | undefined;
 	try {
-		srcDb = openSqliteWithTimeout(sqlite, sourceDbPath, true);
+		srcDb = openSqliteWithTimeout(sourceDbPath, true);
 		if (!verifyRequiredTables(srcDb)) {
 			return undefined;
 		}
@@ -1394,9 +1254,9 @@ export async function forkSqliteConversationAtCheckpoint(
 	}
 
 	let origTrajectoryId: string | undefined;
-	let dstDb: import("node:sqlite").DatabaseSync | undefined;
+	let dstDb: DatabaseSync | undefined;
 	try {
-		dstDb = openSqliteWithTimeout(sqlite, targetDbPath, false);
+		dstDb = openSqliteWithTimeout(targetDbPath, false);
 		// 在副本上校验检查点，原库可以在复制期间继续接收写入。
 		const watermarks = readSqliteWatermarks(dstDb);
 		if (
@@ -1519,12 +1379,10 @@ export async function hasValidAgentMetadataBlob(
 	if (!fs.existsSync(dbPath)) {
 		return true;
 	}
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return true;
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, true, 500);
+		db = openSqliteWithTimeout(dbPath, true, 500);
 		const hasBlobTable = db
 			.prepare(
 				"SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'",
@@ -1623,8 +1481,6 @@ export async function cloneTemplateSqliteConversationWithPreload(
 	if (!config.enableSqliteFork || !templateSessionId || turns.length === 0) {
 		return undefined;
 	}
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return undefined;
 
 	const convDir = resolveAgyConversationsDir(config);
 	const templateDbPath = path.join(convDir, `${templateSessionId}.db`);
@@ -1634,9 +1490,9 @@ export async function cloneTemplateSqliteConversationWithPreload(
 	let templateReady = false;
 	while (!options?.signal?.aborted) {
 		if (fs.existsSync(templateDbPath)) {
-			let probeDb: import("node:sqlite").DatabaseSync | undefined;
+			let probeDb: DatabaseSync | undefined;
 			try {
-				probeDb = openSqliteWithTimeout(sqlite, templateDbPath, true, 300);
+				probeDb = openSqliteWithTimeout(templateDbPath, true, 300);
 				if (verifyRequiredTables(probeDb)) {
 					const hasBlobTable = probeDb
 						.prepare(
@@ -1679,9 +1535,9 @@ export async function cloneTemplateSqliteConversationWithPreload(
 	const targetDbPath = path.join(convDir, `${clonedSessionId}.db`);
 	const escapedTarget = targetDbPath.replace(/'/g, "''");
 
-	let srcDb: import("node:sqlite").DatabaseSync | undefined;
+	let srcDb: DatabaseSync | undefined;
 	try {
-		srcDb = openSqliteWithTimeout(sqlite, templateDbPath, true);
+		srcDb = openSqliteWithTimeout(templateDbPath, true);
 		srcDb.exec(`VACUUM INTO '${escapedTarget}'`);
 	} catch {
 		cleanupDbFilesSafe(targetDbPath);
@@ -1694,9 +1550,9 @@ export async function cloneTemplateSqliteConversationWithPreload(
 		}
 	}
 
-	let dstDb: import("node:sqlite").DatabaseSync | undefined;
+	let dstDb: DatabaseSync | undefined;
 	try {
-		dstDb = openSqliteWithTimeout(sqlite, targetDbPath, false);
+		dstDb = openSqliteWithTimeout(targetDbPath, false);
 		const origMeta = dstDb
 			.prepare("SELECT trajectory_id FROM trajectory_meta LIMIT 1")
 			.get() as { trajectory_id?: string } | undefined;
@@ -1771,9 +1627,6 @@ export async function createPreloadedSqliteConversation(
 		return undefined;
 	}
 
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return undefined;
-
 	const convDir = resolveAgyConversationsDir(config);
 	try {
 		fs.mkdirSync(convDir, { recursive: true });
@@ -1784,9 +1637,9 @@ export async function createPreloadedSqliteConversation(
 	const sessionId = crypto.randomUUID();
 	const dbPath = path.join(convDir, `${sessionId}.db`);
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, false);
+		db = openSqliteWithTimeout(dbPath, false);
 		db.exec(`
 			PRAGMA user_version = 1;
 			CREATE TABLE trajectory_meta (
@@ -1903,12 +1756,10 @@ export async function appendPreloadedTurnsToSqliteConversation(
 	if (!fs.existsSync(dbPath)) {
 		return false;
 	}
-	const sqlite = await loadNodeSqlite();
-	if (!sqlite) return false;
 
-	let db: import("node:sqlite").DatabaseSync | undefined;
+	let db: DatabaseSync | undefined;
 	try {
-		db = openSqliteWithTimeout(sqlite, dbPath, false);
+		db = openSqliteWithTimeout(dbPath, false);
 		if (!verifyRequiredTables(db)) {
 			return false;
 		}

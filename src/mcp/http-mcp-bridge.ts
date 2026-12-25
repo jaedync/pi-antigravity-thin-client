@@ -439,7 +439,20 @@ export class LocalHttpMcpBridge {
 		}
 
 		const srv = http.createServer((req, res) => {
-			void this.handleHttpRequest(req, res);
+			this.handleHttpRequest(req, res).catch(() => {
+				if (!res.headersSent) {
+					res.writeHead(500, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							jsonrpc: "2.0",
+							id: null,
+							error: { code: -32603, message: "Internal error" },
+						}),
+					);
+				} else if (!res.writableEnded) {
+					res.end();
+				}
+			});
 		});
 
 		await new Promise<void>((resolve, reject) => {
@@ -484,7 +497,24 @@ export class LocalHttpMcpBridge {
 	}
 
 	unregisterSessionBinding(token: string): void {
+		const binding = this.bindingsByToken.get(token);
 		this.bindingsByToken.delete(token);
+		const agySessionId = binding?.agySessionId;
+		if (agySessionId) {
+			this.cancelledSessions.delete(agySessionId);
+			for (let i = this.recentAnnouncements.length - 1; i >= 0; i--) {
+				if (this.recentAnnouncements[i].agySessionId === agySessionId) {
+					this.recentAnnouncements.splice(i, 1);
+				}
+			}
+			for (const waiter of Array.from(this.announcementWaiters)) {
+				if (waiter.agySessionId === agySessionId) {
+					clearTimeout(waiter.timer);
+					this.announcementWaiters.delete(waiter);
+					waiter.resolve(false);
+				}
+			}
+		}
 		const clients = this.sseClientsByToken.get(token);
 		if (clients) {
 			for (const res of clients) {
@@ -755,9 +785,9 @@ export class LocalHttpMcpBridge {
 			return;
 		}
 
-		let rpc: Record<string, unknown>;
+		let parsedBody: unknown;
 		try {
-			rpc = JSON.parse(rawBody) as Record<string, unknown>;
+			parsedBody = JSON.parse(rawBody);
 		} catch {
 			res.writeHead(200, { "Content-Type": "application/json" });
 			res.end(
@@ -769,6 +799,18 @@ export class LocalHttpMcpBridge {
 			);
 			return;
 		}
+		if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: null,
+					error: { code: -32600, message: "Invalid Request" },
+				}),
+			);
+			return;
+		}
+		const rpc = parsedBody as Record<string, unknown>;
 
 		const id = rpc.id;
 		const method = typeof rpc.method === "string" ? rpc.method : "";

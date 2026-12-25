@@ -38,6 +38,9 @@ function matchesSingleType(value: unknown, expectedType: string): boolean {
 
 function deepEqualPrimitiveOrJson(a: unknown, b: unknown): boolean {
 	if (Object.is(a, b)) return true;
+	if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+		return false;
+	}
 	try {
 		return JSON.stringify(a) === JSON.stringify(b);
 	} catch {
@@ -193,23 +196,39 @@ function validateNode(
 	}
 
 	if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
-		const okCount = schema.oneOf.filter((branch) => {
-			if (!branch || typeof branch !== "object") return true;
-			const subIssues: ValidationIssue[] = [];
-			validateNode(
-				value,
-				branch as Record<string, unknown>,
-				currentPath,
-				subIssues,
-				rootSchema,
-				refDepth + 1,
-			);
-			return subIssues.length === 0;
-		}).length;
+		let okCount = 0;
+		for (const branch of schema.oneOf) {
+			if (!branch || typeof branch !== "object") {
+				okCount++;
+			} else {
+				const subIssues: ValidationIssue[] = [];
+				validateNode(
+					value,
+					branch as Record<string, unknown>,
+					currentPath,
+					subIssues,
+					rootSchema,
+					refDepth + 1,
+				);
+				if (subIssues.length === 0) {
+					okCount++;
+				}
+			}
+			if (okCount > 1) {
+				break;
+			}
+		}
 		if (okCount === 0) {
 			issues.push({
 				path: currentPath,
 				message: `value matches none of the oneOf schemas (actual type: ${getJsonType(value)})`,
+			});
+			return;
+		}
+		if (okCount > 1) {
+			issues.push({
+				path: currentPath,
+				message: `value matches multiple oneOf schemas, expected exactly 1 (actual type: ${getJsonType(value)})`,
 			});
 			return;
 		}
@@ -283,7 +302,8 @@ function validateNode(
 				? (schema.properties as Record<string, unknown>)
 				: undefined;
 		const hasComposite =
-			Array.isArray(schema.allOf) || Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf);
+			schema.additionalProperties === false &&
+			(Array.isArray(schema.allOf) || Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf));
 		const compositeKeys = hasComposite
 			? collectDeclaredPropertyKeys(schema, rootSchema)
 			: undefined;

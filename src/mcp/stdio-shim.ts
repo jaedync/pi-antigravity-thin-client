@@ -9,16 +9,20 @@ import { fileURLToPath } from "node:url";
  */
 export async function runStdioToHttpMcpShim(targetUrl: string, bearerToken: string): Promise<void> {
 	const decoder = new StringDecoder("utf8");
-	let buffer = "";
+	let stdinChunks: string[] = [];
 	const inflight = new Set<Promise<void>>();
 
 	const forwardLine = async (line: string): Promise<void> => {
-		let parsed: Record<string, unknown>;
+		let rawParsed: unknown;
 		try {
-			parsed = JSON.parse(line) as Record<string, unknown>;
+			rawParsed = JSON.parse(line);
 		} catch {
 			return;
 		}
+		if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+			return;
+		}
+		const parsed = rawParsed as Record<string, unknown>;
 
 		const hasId = "id" in parsed && parsed.id !== undefined;
 		try {
@@ -83,48 +87,83 @@ export async function runStdioToHttpMcpShim(targetUrl: string, bearerToken: stri
 				signal: sseAbort.signal,
 			});
 			if (!res.ok || !res.body) return;
-			const sseDecoder = new StringDecoder("utf8");
-			let sseBuf = "";
+			const sseDecoder = new TextDecoder("utf-8");
+			let sseChunks: string[] = [];
 			for await (const chunk of res.body) {
-				sseBuf += sseDecoder.write(Buffer.from(chunk));
-				let nl = sseBuf.indexOf("\n");
+				const text = sseDecoder.decode(chunk, { stream: true });
+				let start = 0;
+				let nl = text.indexOf("\n", start);
+				if (nl === -1) {
+					if (text.length > 0) sseChunks.push(text);
+					continue;
+				}
 				while (nl !== -1) {
-					const rawLine = sseBuf.slice(0, nl).trim();
-					sseBuf = sseBuf.slice(nl + 1);
+					const seg = text.slice(start, nl);
+					let rawLine: string;
+					if (sseChunks.length > 0) {
+						sseChunks.push(seg);
+						rawLine = sseChunks.join("").trim();
+						sseChunks = [];
+					} else {
+						rawLine = seg.trim();
+					}
 					if (rawLine.startsWith("data:")) {
 						const payload = rawLine.slice(5).trim();
 						if (payload.length > 0) {
 							process.stdout.write(`${payload}\n`);
 						}
 					}
-					nl = sseBuf.indexOf("\n");
+					start = nl + 1;
+					nl = text.indexOf("\n", start);
+				}
+				if (start < text.length) {
+					sseChunks.push(text.slice(start));
 				}
 			}
 		} catch {
 			// stdin 结束主动中断或宿主关闭连接时静默退出
 		}
 	};
-	void startSseNotificationPump();
+	startSseNotificationPump().catch(() => {});
 
 	process.stdin.on("data", (chunk: Buffer) => {
-		buffer += decoder.write(chunk);
-		let idx = buffer.indexOf("\n");
+		const text = decoder.write(chunk);
+		let start = 0;
+		let idx = text.indexOf("\n", start);
+		if (idx === -1) {
+			if (text.length > 0) stdinChunks.push(text);
+			return;
+		}
 		while (idx !== -1) {
-			const line = buffer.slice(0, idx).trim();
-			buffer = buffer.slice(idx + 1);
+			const seg = text.slice(start, idx);
+			let line: string;
+			if (stdinChunks.length > 0) {
+				stdinChunks.push(seg);
+				line = stdinChunks.join("").trim();
+				stdinChunks = [];
+			} else {
+				line = seg.trim();
+			}
 			if (line.length > 0) {
 				dispatchLine(line);
 			}
-			idx = buffer.indexOf("\n");
+			start = idx + 1;
+			idx = text.indexOf("\n", start);
+		}
+		if (start < text.length) {
+			stdinChunks.push(text.slice(start));
 		}
 	});
 
 	process.stdin.on("end", () => {
-		const rest = (buffer + decoder.end()).trim();
+		const tail = decoder.end();
+		if (tail.length > 0) stdinChunks.push(tail);
+		const rest = stdinChunks.join("").trim();
+		stdinChunks = [];
 		if (rest.length > 0) {
 			dispatchLine(rest);
 		}
-		void Promise.allSettled(Array.from(inflight)).finally(() => {
+		Promise.allSettled(Array.from(inflight)).finally(() => {
 			sseAbort.abort();
 		});
 	});
@@ -158,7 +197,8 @@ export function buildInlineStdioShimCommand(
 		'})();',
 		'async function send(line) {',
 		'  let msg; try { msg = JSON.parse(line); } catch { return; }',
-		'  const hasId = msg && msg.id !== undefined;',
+		'  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;',
+		'  const hasId = msg.id !== undefined;',
 		'  try {',
 		'    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token }, body: line });',
 		'    const txt = (await res.text()).trim();',

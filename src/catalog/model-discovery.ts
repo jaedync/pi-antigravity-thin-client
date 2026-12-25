@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
@@ -471,16 +472,31 @@ export function readCachedCatalog(env: NodeJS.ProcessEnv = process.env): Discove
 	return undefined;
 }
 
-/** 将最新探测到的模型快照持久化至缓存目录 */
+/** 将最新探测到的模型快照持久化至缓存目录（临时文件 + 原子 rename，避免并发读到半写 JSON） */
 export function writeCachedCatalog(
 	snapshot: DiscoveredCatalogSnapshot,
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
+	let tmpPath: string | undefined;
 	try {
 		const cachePath = resolveModelCachePath(env);
-		fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-		fs.writeFileSync(cachePath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+		const dir = path.dirname(cachePath);
+		fs.mkdirSync(dir, { recursive: true });
+		tmpPath = path.join(
+			dir,
+			`.${path.basename(cachePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+		);
+		fs.writeFileSync(tmpPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+		fs.renameSync(tmpPath, cachePath);
+		tmpPath = undefined;
 	} catch {
+		if (tmpPath) {
+			try {
+				fs.rmSync(tmpPath, { force: true });
+			} catch {
+				// 忽略清理异常
+			}
+		}
 		// 忽略只读文件系统异常
 	}
 }
