@@ -500,6 +500,15 @@ function scheduleOrphanedSessionDbCleanup(
 	setTimeout(tryUnlink, 1_800).unref();
 }
 
+type ConnPhase =
+	| { kind: "uninitialized" }
+	| { kind: "initializing"; promise: Promise<AcpInitializeResult> }
+	| { kind: "ready"; init: AcpInitializeResult }
+	| { kind: "disposing"; promise: Promise<void> }
+	| { kind: "closed" };
+
+const ORPHANED_RPC_RETAIN_GRACE_MS = 5 * 60_000;
+
 /** 封装单个已握手 `agy acp` 子进程连接 */
 export class AcpClientConnection {
 	readonly binary: ResolvedBinary;
@@ -513,6 +522,7 @@ export class AcpClientConnection {
 		JsonRpcId,
 		{ method: string; expiresAtMs: number }
 	>();
+	private readonly pendingOrphanCloses = new Set<Promise<void>>();
 	private readonly activeSessions = new Set<string>();
 	private readonly stderrTail: string[] = [];
 	private readonly sessionCloseTimeoutMs: number;
@@ -520,13 +530,11 @@ export class AcpClientConnection {
 	private readonly onCloseCallback?: (conn: AcpClientConnection) => void;
 	private readonly onSessionCloseTimeoutCallback?: (conn: AcpClientConnection) => void;
 	private nextRpcId = 1;
-	private closed = false;
-	private disposing = false;
+	private phase: ConnPhase = { kind: "uninitialized" };
+	private stdinClosing = false;
 	private closeTimedOut = false;
 	private processGroupSignaled = false;
-	private disposePromise?: Promise<void>;
-	private initPromise?: Promise<AcpInitializeResult>;
-	private initResult?: AcpInitializeResult;
+	private lastInitResult?: AcpInitializeResult;
 	private handlers: AcpServerHandlers;
 
 	constructor(
@@ -614,7 +622,10 @@ export class AcpClientConnection {
 			this.failAllPending(err);
 		});
 		this.proc.on("close", (code, signal) => {
-			this.closed = true;
+			if (this.phase.kind !== "disposing") {
+				this.phase = { kind: "closed" };
+			}
+			this.activeSessions.clear();
 			this.signalPosixProcessGroupOnce("SIGTERM");
 			liveManagedConnections.delete(this);
 			const tail = this.stderrTail.length > 0 ? `: ${this.stderrTail.slice(-3).join(" | ")}` : "";
@@ -636,20 +647,42 @@ export class AcpClientConnection {
 	}
 
 	get isAlive(): boolean {
-		return !this.closed && this.proc.exitCode === null && !this.proc.killed;
+		return (
+			this.phase.kind !== "disposing" &&
+			this.phase.kind !== "closed" &&
+			this.proc.exitCode === null &&
+			!this.proc.killed
+		);
+	}
+
+	private get canSendInternalRpc(): boolean {
+		return (
+			this.phase.kind !== "closed" &&
+			!this.stdinClosing &&
+			this.proc.exitCode === null &&
+			!this.proc.killed
+		);
 	}
 
 	/** Fork: an RPC is waiting for agy, or a session on this process is still open. */
 	get hasOpenWork(): boolean {
+		let hasFreshOrphan = false;
 		if (this.orphanedSessionOpenRpcs.size > 0) {
 			const now = Date.now();
 			for (const [id, entry] of this.orphanedSessionOpenRpcs) {
-				if (entry.expiresAtMs <= now) {
+				if (entry.expiresAtMs > now) {
+					hasFreshOrphan = true;
+				} else if (now - entry.expiresAtMs > ORPHANED_RPC_RETAIN_GRACE_MS) {
 					this.orphanedSessionOpenRpcs.delete(id);
 				}
 			}
 		}
-		return this.pending.size > 0 || this.activeSessions.size > 0 || this.orphanedSessionOpenRpcs.size > 0;
+		return this.pending.size > 0 || this.activeSessions.size > 0 || hasFreshOrphan;
+	}
+
+	/** Fork: true when live sessions or active caller RPCs exist (excluding abandoned open RPCs). */
+	get hasActiveSessionsOrPendingRpcs(): boolean {
+		return this.pending.size > 0 || this.activeSessions.size > 0;
 	}
 
 	/** Synchronous best-effort teardown invoked from Node's process exit hook. */
@@ -667,11 +700,11 @@ export class AcpClientConnection {
 	}
 
 	get capabilities(): AcpInitializeResult["agentCapabilities"] | undefined {
-		return this.initResult?.agentCapabilities;
+		return this.lastInitResult?.agentCapabilities;
 	}
 
 	get initializeInfo(): AcpInitializeResult | undefined {
-		return this.initResult;
+		return this.lastInitResult;
 	}
 
 	setHandlers(handlers: AcpServerHandlers): void {
@@ -679,7 +712,13 @@ export class AcpClientConnection {
 	}
 
 	trackSession(sessionId: string): void {
-		this.activeSessions.add(sessionId);
+		if (this.isAlive) {
+			this.activeSessions.add(sessionId);
+			return;
+		}
+		if (this.phase.kind === "disposing" && this.canSendInternalRpc) {
+			this.scheduleOrphanClose(sessionId, false);
+		}
 	}
 
 	untrackSession(sessionId: string): void {
@@ -687,14 +726,20 @@ export class AcpClientConnection {
 	}
 
 	async ensureInitialized(signal?: AbortSignal): Promise<AcpInitializeResult> {
-		if (this.initResult) {
-			return this.initResult;
+		if (!this.isAlive) {
+			throw new Error("Antigravity ACP process is not running");
+		}
+		if (this.phase.kind === "ready") {
+			return this.phase.init;
 		}
 		if (signal?.aborted) {
 			throw signal.reason ?? new Error("Request cancelled");
 		}
-		if (!this.initPromise) {
-			this.initPromise = this.request<AcpInitializeResult>(
+		let initPromise: Promise<AcpInitializeResult>;
+		if (this.phase.kind === "initializing") {
+			initPromise = this.phase.promise;
+		} else {
+			const createdPromise = this.requestInternal<AcpInitializeResult>(
 				"initialize",
 				{
 					protocolVersion: 1,
@@ -707,17 +752,34 @@ export class AcpClientConnection {
 					},
 				},
 				{ timeoutMs: INITIALIZE_TIMEOUT_MS },
+				false,
 			)
 				.then((res) => {
-					this.initResult = res;
-					return res;
+					if (
+						this.phase.kind === "initializing" &&
+						this.phase.promise === createdPromise &&
+						this.isAlive
+					) {
+						this.lastInitResult = res;
+						this.phase = { kind: "ready", init: res };
+						return res;
+					}
+					throw new Error("Antigravity ACP process is not running");
 				})
 				.catch((err) => {
-					this.initPromise = undefined;
+					if (this.phase.kind === "initializing" && this.phase.promise === createdPromise) {
+						this.phase = { kind: "uninitialized" };
+					}
 					throw err;
 				});
+			this.phase = { kind: "initializing", promise: createdPromise };
+			initPromise = createdPromise;
 		}
-		return racePromiseWithSignal(this.initPromise, signal);
+		const res = await racePromiseWithSignal(initPromise, signal);
+		if (!this.isAlive) {
+			throw new Error("Antigravity ACP process is not running");
+		}
+		return res;
 	}
 
 	request<TResult = unknown>(
@@ -725,7 +787,17 @@ export class AcpClientConnection {
 		params?: unknown,
 		options: { timeoutMs?: number; signal?: AbortSignal } = {},
 	): Promise<TResult> {
-		if (!this.isAlive) {
+		return this.requestInternal<TResult>(method, params, options, false);
+	}
+
+	private requestInternal<TResult = unknown>(
+		method: string,
+		params: unknown,
+		options: { timeoutMs?: number; signal?: AbortSignal },
+		allowDuringDispose: boolean,
+	): Promise<TResult> {
+		const canSend = allowDuringDispose ? this.canSendInternalRpc : this.isAlive;
+		if (!canSend) {
 			return Promise.reject(new Error("Antigravity ACP process is not running"));
 		}
 		if (options.signal?.aborted) {
@@ -795,17 +867,19 @@ export class AcpClientConnection {
 	async closeSessionSafe(
 		sessionId: string,
 		timeoutMs: number = this.sessionCloseTimeoutMs,
+		allowDuringDispose = false,
 	): Promise<boolean> {
 		this.activeSessions.delete(sessionId);
-		if (!this.isAlive) return true;
+		const canSend = allowDuringDispose ? this.canSendInternalRpc : this.isAlive;
+		if (!canSend) return true;
 		try {
-			await this.request("session/close", { sessionId }, { timeoutMs });
+			await this.requestInternal("session/close", { sessionId }, { timeoutMs }, allowDuringDispose);
 			return true;
 		} catch (error) {
 			const timedOut = error instanceof Error && /timed out/i.test(error.message);
 			if (timedOut) {
 				this.closeTimedOut = true;
-				if (!this.disposing) {
+				if (this.phase.kind !== "disposing" && this.phase.kind !== "closed") {
 					this.onSessionCloseTimeoutCallback?.(this);
 				}
 				return false;
@@ -815,28 +889,76 @@ export class AcpClientConnection {
 		}
 	}
 
+	private scheduleOrphanClose(sessionId: string, cleanupDb: boolean): void {
+		const task = this.closeSessionSafe(sessionId, this.sessionCloseTimeoutMs, true)
+			.catch(() => false)
+			.then(() => {
+				if (cleanupDb) {
+					scheduleOrphanedSessionDbCleanup(
+						this.profile.geminiDir,
+						this.profile.appDataDirName,
+						sessionId,
+					);
+				}
+			})
+			.finally(() => {
+				this.pendingOrphanCloses.delete(task);
+			});
+		this.pendingOrphanCloses.add(task);
+	}
+
 	/** 优雅关闭连接、清理临时挂载 Agent 描述并在超时后回收跨平台子进程树 */
 	async dispose(): Promise<void> {
-		if (this.disposePromise) {
-			return this.disposePromise;
+		if (this.phase.kind === "disposing") {
+			return this.phase.promise;
 		}
-		this.disposePromise = this.disposeInternal();
-		return this.disposePromise;
+		if (this.phase.kind === "closed") {
+			return;
+		}
+		let resolveDispose!: () => void;
+		const promise = new Promise<void>((resolve) => {
+			resolveDispose = resolve;
+		});
+		this.phase = { kind: "disposing", promise };
+		try {
+			await this.disposeInternal();
+		} finally {
+			resolveDispose();
+		}
 	}
 
 	private async disposeInternal(): Promise<void> {
-		this.disposing = true;
+		const disposeError = new Error("Antigravity ACP connection is disposing");
+		const existingPending = Array.from(this.pending.entries());
+		this.pending.clear();
+		for (const [id, entry] of existingPending) {
+			if (entry.method === "session/new" || entry.method === "session/resume") {
+				this.orphanedSessionOpenRpcs.set(id, {
+					method: entry.method,
+					expiresAtMs: Date.now() + this.orphanedRpcTtlMs,
+				});
+			}
+			if (entry.timer) clearTimeout(entry.timer);
+			entry.cleanupAbort?.();
+			entry.reject(disposeError);
+		}
+
 		const sessions = Array.from(this.activeSessions);
 		this.activeSessions.clear();
 
 		const closeResults = await Promise.allSettled(
-			sessions.map((sessionId) => this.closeSessionSafe(sessionId)),
+			sessions.map((sessionId) => this.closeSessionSafe(sessionId, this.sessionCloseTimeoutMs, true)),
 		);
+		while (this.pendingOrphanCloses.size > 0) {
+			const batch = Array.from(this.pendingOrphanCloses);
+			await Promise.allSettled(batch);
+		}
 		const anyCloseTimedOut =
 			this.closeTimedOut ||
 			closeResults.some((result) => result.status === "fulfilled" && result.value === false);
 
-		if (this.isAlive) {
+		this.stdinClosing = true;
+		if (this.proc.exitCode === null && !this.proc.killed) {
 			if (anyCloseTimedOut) {
 				await this.forceKillProcessTree();
 			} else {
@@ -878,7 +1000,9 @@ export class AcpClientConnection {
 		// worker children cannot survive as orphans, without re-signaling an already-reaped PGID later.
 		this.signalPosixProcessGroupOnce("SIGTERM");
 		liveManagedConnections.delete(this);
-		this.closed = true;
+		this.phase = { kind: "closed" };
+		this.activeSessions.clear();
+		this.failAllPending(new Error("Antigravity ACP connection closed"));
 		this.orphanedSessionOpenRpcs.clear();
 		try {
 			this.proc.stdin.destroy();
@@ -949,7 +1073,12 @@ export class AcpClientConnection {
 
 	private writeJson(payload: unknown): void {
 		try {
-			if (this.closed || this.proc.stdin.destroyed || !this.proc.stdin.writable) {
+			if (
+				this.phase.kind === "closed" ||
+				this.stdinClosing ||
+				this.proc.stdin.destroyed ||
+				!this.proc.stdin.writable
+			) {
 				this.failAllPending(new Error("Antigravity ACP stdin is not writable"));
 				return;
 			}
@@ -971,17 +1100,7 @@ export class AcpClientConnection {
 					if ("result" in msg && msg.result && typeof msg.result === "object") {
 						const sid = (msg.result as { sessionId?: unknown }).sessionId;
 						if (typeof sid === "string" && sid.length > 0) {
-							this.closeSessionSafe(sid)
-								.catch(() => {})
-								.finally(() => {
-									if (orphaned.method === "session/new") {
-										scheduleOrphanedSessionDbCleanup(
-											this.profile.geminiDir,
-											this.profile.appDataDirName,
-											sid,
-										);
-									}
-								});
+							this.scheduleOrphanClose(sid, orphaned.method === "session/new");
 						}
 					}
 				}
@@ -1127,16 +1246,25 @@ export function resolveProcessProfileForConfig(
 	};
 }
 
+type PoolSlot =
+	| {
+			kind: "initializing";
+			conn: AcpClientConnection;
+			promise: Promise<AcpClientConnection>;
+			waiters: number;
+			epoch: number;
+			abandoned: boolean;
+	  }
+	| {
+			kind: "ready";
+			conn: AcpClientConnection;
+			lastAcquiredAtMs: number;
+	  };
+
 /** 管理不同 Profile 的常驻 `agy acp` 进程池与统一释放 */
 export class AcpProcessManager {
-	private readonly pool = new Map<string, AcpClientConnection>();
-	private readonly initializing = new Map<
-		string,
-		{ promise: Promise<AcpClientConnection>; waiters: number }
-	>();
-	private readonly initializingConns = new Set<AcpClientConnection>();
-	/** Fork: when `acquire` last handed out each pooled process (src/session/idle-release.ts). */
-	private readonly lastAcquiredAtMs = new WeakMap<AcpClientConnection, number>();
+	private readonly slots = new Map<string, PoolSlot>();
+	private readonly disposingConns = new Set<AcpClientConnection>();
 	private readonly sessionCloseTimeoutMs?: number;
 	private readonly orphanedRpcTtlMs?: number;
 	private sharedHandlers: AcpServerHandlers = {};
@@ -1148,18 +1276,28 @@ export class AcpProcessManager {
 		this.orphanedRpcTtlMs = options.orphanedRpcTtlMs;
 	}
 
+	private disposeTracked(conn: AcpClientConnection): Promise<void> {
+		this.disposingConns.add(conn);
+		return conn.dispose().finally(() => {
+			this.disposingConns.delete(conn);
+		});
+	}
+
 	private pruneDeadPoolEntries(): void {
-		for (const [key, conn] of this.pool.entries()) {
-			if (!conn.isAlive) {
-				this.pool.delete(key);
+		for (const [key, slot] of this.slots.entries()) {
+			if (slot.kind === "ready" && !slot.conn.isAlive) {
+				this.slots.delete(key);
 			}
 		}
 	}
 
 	private removeFromPool(target: AcpClientConnection): void {
-		for (const [key, conn] of this.pool.entries()) {
-			if (conn === target) {
-				this.pool.delete(key);
+		for (const [key, slot] of this.slots.entries()) {
+			if (slot.conn === target) {
+				if (slot.kind === "initializing") {
+					slot.abandoned = true;
+				}
+				this.slots.delete(key);
 			}
 		}
 	}
@@ -1170,7 +1308,15 @@ export class AcpProcessManager {
 
 	get hasLiveProcesses(): boolean {
 		this.pruneDeadPoolEntries();
-		return this.pool.size > 0 || this.initializingConns.size > 0;
+		for (const slot of this.slots.values()) {
+			if (slot.kind === "ready" && slot.conn.isAlive) {
+				return true;
+			}
+			if (slot.kind === "initializing" && !slot.abandoned && slot.conn.isAlive) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	hasPooledConnection(
@@ -1181,16 +1327,16 @@ export class AcpProcessManager {
 		const baseProfile = resolveProcessProfileForConfig(config);
 		const profile: AcpProcessProfile = { ...baseProfile, ...profileOverride };
 		const key = buildProfileKey(profile);
-		return Boolean(this.pool.get(key)?.isAlive || this.initializing.has(key));
+		const slot = this.slots.get(key);
+		if (!slot) return false;
+		if (slot.kind === "ready") return slot.conn.isAlive;
+		return !slot.abandoned && slot.conn.isAlive;
 	}
 
 	setHandlers(handlers: AcpServerHandlers): void {
 		this.sharedHandlers = handlers;
-		for (const conn of this.pool.values()) {
-			conn.setHandlers(handlers);
-		}
-		for (const conn of this.initializingConns) {
-			conn.setHandlers(handlers);
+		for (const slot of this.slots.values()) {
+			slot.conn.setHandlers(handlers);
 		}
 	}
 
@@ -1208,32 +1354,63 @@ export class AcpProcessManager {
 		profileOverride?: Partial<AcpProcessProfile>,
 		signal?: AbortSignal,
 	): Promise<AcpClientConnection> {
-		if (signal?.aborted) {
-			throw signal.reason ?? new Error("Request cancelled");
-		}
-		this.pruneDeadPoolEntries();
-
 		const baseProfile = resolveProcessProfileForConfig(config);
 		const profile: AcpProcessProfile = { ...baseProfile, ...profileOverride };
 		const key = buildProfileKey(profile);
+		const epochAtCall = this.disposeEpoch;
 
-		const existing = this.pool.get(key);
-		if (existing?.isAlive) {
-			this.lastAcquiredAtMs.set(existing, Date.now());
-			await existing.ensureInitialized(signal);
-			this.onProcessAcquired?.();
-			return existing;
-		}
+		while (true) {
+			if (signal?.aborted) {
+				throw signal.reason ?? new Error("Request cancelled");
+			}
+			if (this.disposeEpoch !== epochAtCall) {
+				throw new Error("Antigravity ACP process pool is closed");
+			}
+			this.pruneDeadPoolEntries();
 
-		let initEntry = this.initializing.get(key);
-		if (!initEntry) {
-			const epochAtStart = this.disposeEpoch;
-			const createdEntry: { promise: Promise<AcpClientConnection>; waiters: number } = {
-				promise: Promise.reject(new Error("uninitialized")),
-				waiters: 0,
-			};
-			createdEntry.promise.catch(() => {});
-			createdEntry.promise = (async () => {
+			const existingSlot = this.slots.get(key);
+			if (existingSlot?.kind === "ready") {
+				const candidate = existingSlot.conn;
+				if (candidate.isAlive) {
+					existingSlot.lastAcquiredAtMs = Date.now();
+					try {
+						await candidate.ensureInitialized(signal);
+					} catch (error) {
+						if (signal?.aborted) throw error;
+						if (this.disposeEpoch !== epochAtCall) {
+							throw new Error("Antigravity ACP process pool is closed");
+						}
+						if (!candidate.isAlive) {
+							if (this.slots.get(key) === existingSlot) {
+								this.slots.delete(key);
+							}
+							continue;
+						}
+						throw error;
+					}
+					if (signal?.aborted) {
+						throw signal.reason ?? new Error("Request cancelled");
+					}
+					if (this.disposeEpoch !== epochAtCall) {
+						throw new Error("Antigravity ACP process pool is closed");
+					}
+					const currentSlot = this.slots.get(key);
+					if (
+						candidate.isAlive &&
+						currentSlot?.kind === "ready" &&
+						currentSlot.conn === candidate
+					) {
+						currentSlot.lastAcquiredAtMs = Date.now();
+						this.onProcessAcquired?.();
+						return candidate;
+					}
+					continue;
+				}
+				this.slots.delete(key);
+			}
+
+			let slot = this.slots.get(key);
+			if (!slot || slot.kind !== "initializing" || slot.abandoned || !slot.conn.isAlive) {
 				const binary = this.resolveBinary(config);
 				const conn = new AcpClientConnection(binary, profile, this.sharedHandlers, process.env, {
 					sessionCloseTimeoutMs: this.sessionCloseTimeoutMs,
@@ -1243,56 +1420,97 @@ export class AcpProcessManager {
 						this.evict(wedged).catch(() => {});
 					},
 				});
-				this.initializingConns.add(conn);
-				try {
-					await conn.ensureInitialized();
-					if (this.disposeEpoch !== epochAtStart || createdEntry.waiters <= 0) {
-						await conn.dispose();
-						throw new Error("Antigravity ACP process pool is closed");
+				const createdSlot: Extract<PoolSlot, { kind: "initializing" }> = {
+					kind: "initializing",
+					conn,
+					promise: Promise.reject(new Error("uninitialized")),
+					waiters: 0,
+					epoch: epochAtCall,
+					abandoned: false,
+				};
+				createdSlot.promise.catch(() => {});
+				this.slots.set(key, createdSlot);
+
+				createdSlot.promise = (async () => {
+					try {
+						await conn.ensureInitialized();
+						if (
+							this.disposeEpoch !== epochAtCall ||
+							createdSlot.waiters <= 0 ||
+							createdSlot.abandoned ||
+							!conn.isAlive ||
+							this.slots.get(key) !== createdSlot
+						) {
+							createdSlot.abandoned = true;
+							if (this.slots.get(key) === createdSlot) {
+								this.slots.delete(key);
+							}
+							await this.disposeTracked(conn);
+							throw new Error("Antigravity ACP process pool is closed");
+						}
+						this.slots.set(key, {
+							kind: "ready",
+							conn,
+							lastAcquiredAtMs: Date.now(),
+						});
+						this.onProcessAcquired?.();
+						return conn;
+					} catch (error) {
+						createdSlot.abandoned = true;
+						if (this.slots.get(key) === createdSlot) {
+							this.slots.delete(key);
+						}
+						await this.disposeTracked(conn);
+						throw error;
 					}
-					this.pool.set(key, conn);
-					this.lastAcquiredAtMs.set(conn, Date.now());
-					this.onProcessAcquired?.();
-					return conn;
-				} catch (error) {
-					await conn.dispose();
-					throw error;
-				} finally {
-					this.initializingConns.delete(conn);
-					if (this.initializing.get(key) === createdEntry) {
-						this.initializing.delete(key);
-					}
+				})();
+				createdSlot.promise.catch(() => {});
+				slot = createdSlot;
+			}
+
+			const boundSlot = slot;
+			boundSlot.waiters++;
+			let waiterActive = true;
+			const releaseWaiter = () => {
+				if (!waiterActive) return;
+				waiterActive = false;
+				boundSlot.waiters = Math.max(0, boundSlot.waiters - 1);
+				if (
+					boundSlot.waiters === 0 &&
+					!boundSlot.abandoned &&
+					this.slots.get(key) === boundSlot
+				) {
+					boundSlot.abandoned = true;
+					this.slots.delete(key);
+					this.disposeTracked(boundSlot.conn).catch(() => {});
 				}
-			})();
-			createdEntry.promise.catch(() => {});
-			this.initializing.set(key, createdEntry);
-			initEntry = createdEntry;
-		}
+			};
+			signal?.addEventListener("abort", releaseWaiter, { once: true });
 
-		const boundEntry = initEntry;
-		boundEntry.waiters++;
-		let waiterActive = true;
-		const releaseWaiter = () => {
-			if (!waiterActive) return;
-			waiterActive = false;
-			boundEntry.waiters = Math.max(0, boundEntry.waiters - 1);
-		};
-		signal?.addEventListener("abort", releaseWaiter, { once: true });
+			let acquired: AcpClientConnection;
+			try {
+				acquired = await racePromiseWithSignal(boundSlot.promise, signal);
+			} finally {
+				signal?.removeEventListener("abort", releaseWaiter);
+				releaseWaiter();
+			}
 
-		try {
-			return await racePromiseWithSignal(boundEntry.promise, signal);
-		} finally {
-			signal?.removeEventListener("abort", releaseWaiter);
-			releaseWaiter();
+			if (signal?.aborted) {
+				throw signal.reason ?? new Error("Request cancelled");
+			}
+			if (this.disposeEpoch !== epochAtCall) {
+				throw new Error("Antigravity ACP process pool is closed");
+			}
+			if (acquired.isAlive) {
+				return acquired;
+			}
 		}
 	}
 
 	/** 从连接池驱逐并强制销毁已卡死或状态异常的单个子进程连接 */
 	async evict(target: AcpClientConnection): Promise<void> {
 		this.removeFromPool(target);
-		this.initializingConns.delete(target);
-		this.lastAcquiredAtMs.delete(target);
-		await target.dispose();
+		await this.disposeTracked(target);
 	}
 
 	/**
@@ -1306,10 +1524,14 @@ export class AcpProcessManager {
 	): Promise<number> {
 		this.pruneDeadPoolEntries();
 		const idle: AcpClientConnection[] = [];
-		for (const conn of this.pool.values()) {
-			const acquiredAt = this.lastAcquiredAtMs.get(conn) ?? 0;
-			if (!inUse(conn) && !conn.hasOpenWork && nowMs - acquiredAt >= idleMs) {
-				idle.push(conn);
+		for (const slot of this.slots.values()) {
+			if (slot.kind !== "ready") continue;
+			if (
+				!inUse(slot.conn) &&
+				!slot.conn.hasOpenWork &&
+				nowMs - slot.lastAcquiredAtMs >= idleMs
+			) {
+				idle.push(slot.conn);
 			}
 		}
 		await Promise.allSettled(idle.map((conn) => this.evict(conn)));
@@ -1318,13 +1540,17 @@ export class AcpProcessManager {
 
 	async disposeAll(): Promise<void> {
 		this.disposeEpoch++;
-		const connections = new Set<AcpClientConnection>([
-			...this.pool.values(),
-			...this.initializingConns.values(),
-		]);
-		this.pool.clear();
-		this.initializing.clear();
-		this.initializingConns.clear();
-		await Promise.allSettled(Array.from(connections, (conn) => conn.dispose()));
+		const connections = new Set<AcpClientConnection>();
+		for (const slot of this.slots.values()) {
+			if (slot.kind === "initializing") {
+				slot.abandoned = true;
+			}
+			connections.add(slot.conn);
+		}
+		for (const conn of this.disposingConns) {
+			connections.add(conn);
+		}
+		this.slots.clear();
+		await Promise.allSettled(Array.from(connections, (conn) => this.disposeTracked(conn)));
 	}
 }

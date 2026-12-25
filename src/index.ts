@@ -26,6 +26,7 @@ import {
 	ANTIGRAVITY_API_ID,
 	ANTIGRAVITY_BASE_URL,
 	ANTIGRAVITY_PROVIDER_ID,
+	CatalogProbeCoordinator,
 	type ChatModelConfig,
 	type DiscoveredCatalogSnapshot,
 	getSeedModels,
@@ -153,6 +154,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		coordinator.setLatestTier(cachedCatalog.tier);
 	}
 	let currentModels: ChatModelConfig[] = cachedCatalog?.models ?? getSeedModels();
+	const probeCoordinator = new CatalogProbeCoordinator();
 	// Display names for models agy reports in its transcripts (subagents, own turns).
 	setAgyModelNames((baseId) => currentModels.find((model) => model.id === baseId)?.name);
 
@@ -164,7 +166,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		models,
 		streamSimple: (model, context, options) => coordinator.streamSimple(model, context, options),
 		async refreshModels(refreshCtx) {
-			if (!refreshCtx.allowNetwork) {
+			if (!refreshCtx.allowNetwork || probeCoordinator.isShutdown) {
 				return applyCachedSnapshot(readCachedCatalog());
 			}
 			if (!refreshCtx.force) {
@@ -176,25 +178,24 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				if (!releaseLock) {
 					return applyCachedSnapshot(readCachedCatalog());
 				}
-				try {
-					const rechecked = readCachedCatalog();
-					if (isCatalogCacheFresh(rechecked)) {
-						return applyCachedSnapshot(rechecked);
-					}
-					const snapshot = await probeLiveAntigravityCatalog(
-						processManager,
-						coordinator.config,
-						process.cwd(),
-						{ signal: refreshCtx.signal, force: false },
-					);
-					if (snapshot.tier) {
-						coordinator.setLatestTier(snapshot.tier);
-					}
-					currentModels = snapshot.models;
-					return snapshot.models;
-				} finally {
+				const rechecked = readCachedCatalog();
+				if (isCatalogCacheFresh(rechecked) || probeCoordinator.isShutdown) {
 					releaseLock();
+					return applyCachedSnapshot(rechecked);
 				}
+				// Ownership of releaseLock transfers into probeLiveAntigravityCatalog so the
+				// lock is never dropped while the underlying probe process is still alive.
+				const snapshot = await probeLiveAntigravityCatalog(
+					processManager,
+					coordinator.config,
+					process.cwd(),
+					{ signal: refreshCtx.signal, force: false, releaseLock },
+				);
+				if (snapshot.tier) {
+					coordinator.setLatestTier(snapshot.tier);
+				}
+				currentModels = snapshot.models;
+				return snapshot.models;
 			}
 			const snapshot = await probeLiveAntigravityCatalog(
 				processManager,
@@ -324,19 +325,23 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	// 3. 注册 `/agy` 命令族
-	let backgroundRefreshController: AbortController | undefined;
 	const refreshAndReRegisterModels = async (
 		ctx: ExtensionContext,
 		overrideSignal?: AbortSignal,
+		releaseLock?: () => void,
 	): Promise<number> => {
 		const signal = overrideSignal ?? ctx.signal;
+		if (probeCoordinator.isShutdown) {
+			releaseLock?.();
+			return currentModels.length;
+		}
 		const snapshot = await probeLiveAntigravityCatalog(
 			processManager,
 			coordinator.config,
 			ctx.cwd,
-			{ signal, force: true },
+			{ signal, force: true, releaseLock },
 		);
-		if (signal?.aborted) {
+		if (signal?.aborted || probeCoordinator.isShutdown) {
 			return currentModels.length;
 		}
 		if (snapshot.tier) {
@@ -379,6 +384,11 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let activePiSessionId: string | undefined;
 
 	pi.on("session_start", async (event, ctx) => {
+		if (probeCoordinator.isShutdown) {
+			return;
+		}
+		const sessionEpoch = probeCoordinator.beginSession();
+
 		let nextPiSessionId: string | undefined;
 		try {
 			nextPiSessionId = ctx.sessionManager?.getSessionId?.();
@@ -413,6 +423,9 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		if (invalidatePrevious) {
 			await invalidatePrevious;
 		}
+		if (!probeCoordinator.isSessionCurrent(sessionEpoch)) {
+			return;
+		}
 
 		// Only refresh a stale catalog in interactive UI sessions; headless runs should not spawn agy acp on startup unless an Antigravity turn actually runs.
 		// When a disk cache already exists, non-Antigravity sessions wait until an Antigravity model is selected, and a cross-process lock avoids stampeding on mass restarts.
@@ -422,62 +435,49 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				!diskCache ||
 				(!isCatalogCacheFresh(diskCache) && ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID);
 			if (shouldBackgroundProbe) {
-				const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
-				if (releaseLock) {
-					let handedOff = false;
-					try {
+				probeCoordinator.startBackgroundProbe({
+					epoch: sessionEpoch,
+					cachePath: resolveModelCachePath(),
+					isCacheFresh: () => {
 						const rechecked = readCachedCatalog();
 						if (isCatalogCacheFresh(rechecked)) {
 							applyCachedSnapshot(rechecked);
-						} else {
-							backgroundRefreshController?.abort();
-							backgroundRefreshController = new AbortController();
-							handedOff = true;
-							refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
-								.catch(() => {})
-								.finally(() => {
-									releaseLock();
-								});
+							return true;
 						}
-					} finally {
-						if (!handedOff) {
-							releaseLock();
-						}
-					}
-				}
+						return false;
+					},
+					run: async (signal, releaseLock) => {
+						await refreshAndReRegisterModels(ctx, signal, releaseLock);
+					},
+				});
 			}
 		}
 	});
 
 	pi.on("model_select", (_event, ctx) => {
+		if (probeCoordinator.isShutdown) {
+			return;
+		}
 		coordinator.setActiveContext(ctx);
 		toolActivation.syncForContext(ctx, coordinator.config);
 		background.sync(ctx);
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 		if (ctx.hasUI && ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && !isCatalogCacheFresh(readCachedCatalog())) {
-			const releaseLock = tryAcquireCatalogProbeLock(resolveModelCachePath());
-			if (releaseLock) {
-				let handedOff = false;
-				try {
+			probeCoordinator.startBackgroundProbe({
+				epoch: probeCoordinator.currentEpoch,
+				cachePath: resolveModelCachePath(),
+				isCacheFresh: () => {
 					const rechecked = readCachedCatalog();
 					if (isCatalogCacheFresh(rechecked)) {
 						applyCachedSnapshot(rechecked);
-					} else {
-						backgroundRefreshController?.abort();
-						backgroundRefreshController = new AbortController();
-						handedOff = true;
-						refreshAndReRegisterModels(ctx, backgroundRefreshController.signal)
-							.catch(() => {})
-							.finally(() => {
-								releaseLock();
-							});
+						return true;
 					}
-				} finally {
-					if (!handedOff) {
-						releaseLock();
-					}
-				}
-			}
+					return false;
+				},
+				run: async (signal, releaseLock) => {
+					await refreshAndReRegisterModels(ctx, signal, releaseLock);
+				},
+			});
 		}
 	});
 
@@ -555,14 +555,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async () => {
 		activePiSessionId = undefined;
+		probeCoordinator.beginShutdown();
 		idleReleaser.stop();
 		restartWake.stop();
 		try {
 			background.end();
 		} finally {
-			backgroundRefreshController?.abort();
-			backgroundRefreshController = undefined;
 			await coordinator.dispose();
+			await probeCoordinator.waitForSettled();
 		}
 	});
 }
