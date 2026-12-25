@@ -2471,6 +2471,117 @@ rl.on("line", (line) => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("H-3: suppresses late-flushed in-turn steps across one or multiple Pi turns while still preserving pre-Pi turns", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-h3-late-flush-"));
+		const convId = "h3h3h3h3-1111-2222-3333-444444444444";
+		const logsDir = path.join(dir, "logs");
+		fs.mkdirSync(logsDir, { recursive: true });
+		try {
+			fs.writeFileSync(
+				path.join(logsDir, "transcript.jsonl"),
+				[
+					JSON.stringify({
+						step_index: 0,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:00Z",
+						content: "init",
+					}),
+					JSON.stringify({
+						step_index: 1,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:01Z",
+						content: "ok",
+					}),
+				].join("\n") + "\n",
+			);
+
+			let now = Date.parse("2026-12-25T10:00:10Z");
+			const emitted: AutonomousTurn[] = [];
+			const watcher = new AgyActivityWatcher({
+				agySessionId: convId,
+				systemDir: dir,
+				isAlive: () => true,
+				onSnapshot: () => {},
+				onTurnFinished: (t) => emitted.push(t),
+				now: () => now,
+			});
+			watcher.poll();
+
+			// Pi Turn 1 runs steps 2..8 (in-turn wakeup at steps 4..5 not flushed yet) and ends
+			watcher.suppressKnownTurns(8, 1);
+
+			// Now steps 4..5 flush late to transcript.jsonl!
+			fs.appendFileSync(
+				path.join(logsDir, "transcript.jsonl"),
+				[
+					JSON.stringify({
+						step_index: 4,
+						source: "SYSTEM",
+						type: "SYSTEM_MESSAGE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:10Z",
+						content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:10Z sender=${convId}/task-4 priority=HIGH content=LateFlush\n</SYSTEM_MESSAGE>`,
+					}),
+					JSON.stringify({
+						step_index: 5,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:11Z",
+						content: "late flushed in-turn answer",
+					}),
+				].join("\n") + "\n",
+			);
+
+			// Pi Turn 2 runs steps 9..10 (turnStartStep = 8, coveredStep = 10) and ends
+			watcher.suppressKnownTurns(10, 8);
+
+			// Polling after Turn 2 must NEVER emit late-flushed step 4 (already covered by Turn 1's overStep = 8)
+			now += 3_000;
+			watcher.poll();
+			assert.equal(
+				emitted.length,
+				0,
+				"late-flushed in-turn step 4 already covered by Turn 1 overStep=8 must stay suppressed after Turn 2",
+			);
+
+			// A genuine new autonomous turn at steps 12..13 (> overStep=10) still emits cleanly!
+			fs.appendFileSync(
+				path.join(logsDir, "transcript.jsonl"),
+				[
+					JSON.stringify({
+						step_index: 12,
+						source: "SYSTEM",
+						type: "SYSTEM_MESSAGE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:20Z",
+						content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:20Z sender=${convId}/task-12 priority=HIGH content=RealAuto\n</SYSTEM_MESSAGE>`,
+					}),
+					JSON.stringify({
+						step_index: 13,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:21Z",
+						content: "real autonomous answer",
+					}),
+				].join("\n") + "\n",
+			);
+			watcher.poll();
+			assert.deepEqual(
+				emitted.map((t) => t.startStep),
+				[12],
+				"genuine autonomous turn after overStep=10 must still emit",
+			);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 

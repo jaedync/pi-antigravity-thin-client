@@ -320,6 +320,7 @@ export class AgyActivityWatcher {
 	private readonly childMessages = new Map<string, Map<string, TaskMessage>>();
 	private readonly emittedTurns = new Set<number>();
 	private readonly truncatedTurnWait = new Map<number, number>();
+	private readonly preservedPreTurnSteps = new Set<number>();
 	private baselineStep: number | undefined;
 	/** The newest step from when Pi's last turn ended. */
 	private overStep: number;
@@ -791,6 +792,7 @@ export class AgyActivityWatcher {
 	 * the transcript can still lack. Returns the step up to which all turns are over.
 	 */
 	suppressKnownTurns(coveredStep = -1, turnStartStep?: number): number {
+		const prevOverStep = this.overStep;
 		let activity: AgyActivity;
 		try {
 			this.transcript.read();
@@ -803,15 +805,19 @@ export class AgyActivityWatcher {
 		}
 		for (const turn of activity.turns) {
 			// Preserve already-finished pre-Pi autonomous turns (for example, truncated turns still
-			// waiting for transcript_full.jsonl) that started at or before the Pi turn's initial step.
+			// waiting for transcript_full.jsonl) only when they were not already covered by an earlier
+			// Pi turn's overStep (or were already preserved from before this Pi turn).
 			if (
 				turnStartStep !== undefined &&
 				turnStartStep >= 0 &&
 				turn.state !== "running" &&
-				turn.startStep <= turnStartStep
+				turn.startStep <= turnStartStep &&
+				(turn.startStep > prevOverStep || this.preservedPreTurnSteps.has(turn.startStep))
 			) {
+				this.preservedPreTurnSteps.add(turn.startStep);
 				continue;
 			}
+			this.preservedPreTurnSteps.delete(turn.startStep);
 			this.emittedTurns.add(turn.startStep);
 			this.truncatedTurnWait.delete(turn.startStep);
 		}
@@ -833,17 +839,23 @@ export class AgyActivityWatcher {
 		for (const turn of activity.turns) {
 			if (turn.state === "running" || turn.startStep <= baseline) continue;
 			if (this.emittedTurns.has(turn.startStep)) continue;
-			if (this.options.alreadyRecorded?.(turn.startStep)) {
+			if (
+				(turn.startStep <= this.overStep && !this.preservedPreTurnSteps.has(turn.startStep)) ||
+				this.options.alreadyRecorded?.(turn.startStep)
+			) {
+				this.preservedPreTurnSteps.delete(turn.startStep);
 				this.emittedTurns.add(turn.startStep);
 				this.truncatedTurnWait.delete(turn.startStep);
 				continue;
 			}
 			if (turnActive && (activeTurnStartStep === undefined || turn.startStep > activeTurnStartStep)) {
+				this.preservedPreTurnSteps.delete(turn.startStep);
 				this.emittedTurns.add(turn.startStep);
 				this.truncatedTurnWait.delete(turn.startStep);
 				continue;
 			}
 			if (this.shouldDeferTruncatedTurn(turn, now)) continue;
+			this.preservedPreTurnSteps.delete(turn.startStep);
 			this.emittedTurns.add(turn.startStep);
 			this.options.onTurnFinished(turn);
 		}
