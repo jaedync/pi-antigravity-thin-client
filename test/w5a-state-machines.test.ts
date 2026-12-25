@@ -2116,4 +2116,362 @@ rl.on("line", (line) => {
 	});
 });
 
+describe("W5A Review Regression Tests (H-1, H-2, M-1, M-2)", () => {
+	it("H-1: fresh probeLiveAntigravityCatalog caller waits for aborting probe to settle and spawns a clean probe", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-h1-abort-join-"));
+		const stateFile = path.join(tmpDir, "probe-h1.log");
+		try {
+			const binPath = writeMockAgy(
+				tmpDir,
+				"mock-h1-probe.mjs",
+				`
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+const stateFile = ${JSON.stringify(stateFile)};
+const log = (s) => fs.appendFileSync(stateFile, s + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let spawnIdx = 0;
+try {
+  spawnIdx = fs.readFileSync(stateFile, "utf8").split("\\n").filter((l) => l === "INIT").length;
+} catch {}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    log("INIT");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    log("SESSION_NEW_" + spawnIdx);
+    const delay = spawnIdx === 0 ? 400 : 10;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: "h1-probe-" + spawnIdx,
+          models: { availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          configOptions: [],
+        },
+      }) + "\\n");
+    }, delay);
+  } else if (msg.method === "session/close") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  }
+});
+rl.on("close", () => {
+  setTimeout(() => {
+    log("EXIT_" + spawnIdx);
+    process.exit(0);
+  }, spawnIdx === 0 ? 120 : 0);
+});
+`,
+			);
+			const env = { PI_CODING_AGENT_DIR: path.join(tmpDir, "pi-agent") };
+			const pm = new AcpProcessManager();
+			const cfg = makeConfig(tmpDir, binPath);
+			const acA = new AbortController();
+			try {
+				const probeA = probeLiveAntigravityCatalog(pm, cfg, tmpDir, {
+					signal: acA.signal,
+					force: true,
+					env,
+				});
+				await waitForFileContent(stateFile, (c) => c.includes("SESSION_NEW_0"));
+
+				// Abort Caller A so probe 0 starts evicting (takes ~120ms to exit)
+				acA.abort(new Error("caller-A-aborted"));
+				await assert.rejects(() => probeA, /caller-A-aborted/);
+
+				// Caller B arrives immediately while probe 0 is still evicting — must NOT inherit Caller A's abort!
+				const snapshotB = await probeLiveAntigravityCatalog(pm, cfg, tmpDir, {
+					force: true,
+					env,
+				});
+				assert.ok(snapshotB.models.some((m) => m.id === "gemini-4-neon"));
+			} finally {
+				await pm.disposeAll();
+			}
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("M-1 & M-2: suppressKnownTurns never regresses overStep and preserves pre-Pi truncated turns", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-m1-m2-"));
+		const convId = "m1m2m1m2-1111-2222-3333-444444444444";
+		const logsDir = path.join(dir, "logs");
+		fs.mkdirSync(logsDir, { recursive: true });
+		try {
+			fs.writeFileSync(
+				path.join(logsDir, "transcript.jsonl"),
+				[
+					JSON.stringify({
+						step_index: 0,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:00Z",
+						content: "init",
+					}),
+					JSON.stringify({
+						step_index: 1,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:01Z",
+						content: "ok",
+					}),
+				].join("\n") + "\n",
+			);
+
+			// M-1: watcher initialized with overStep: 8 while transcript only has steps 0..1
+			let now = Date.parse("2026-12-25T10:00:10Z");
+			const emitted: AutonomousTurn[] = [];
+			const watcher = new AgyActivityWatcher({
+				agySessionId: convId,
+				systemDir: dir,
+				overStep: 8,
+				isAlive: () => true,
+				onSnapshot: () => {},
+				onTurnFinished: (t) => emitted.push(t),
+				now: () => now,
+			});
+			watcher.poll();
+			// suppressKnownTurns(undefined) must NOT regress overStep from 8 down to 1!
+			const afterUndefined = watcher.suppressKnownTurns(undefined);
+			assert.equal(afterUndefined, 8, "suppressKnownTurns(undefined) must preserve existing overStep");
+
+			// M-2: Pre-Pi truncated autonomous turn finishes at steps 10..11; short Pi turn runs (startStep=11, endStep=13)
+			fs.appendFileSync(
+				path.join(logsDir, "transcript.jsonl"),
+				[
+					JSON.stringify({
+						step_index: 10,
+						source: "SYSTEM",
+						type: "SYSTEM_MESSAGE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:10Z",
+						content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:10Z sender=${convId}/task-10 priority=HIGH content=PrePi\n</SYSTEM_MESSAGE>`,
+					}),
+					JSON.stringify({
+						step_index: 11,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:11Z",
+						content: "cut <truncated 500 bytes> end",
+						truncated_fields: ["content"],
+					}),
+				].join("\n") + "\n",
+			);
+			watcher.poll();
+			assert.equal(emitted.length, 0, "truncated pre-Pi turn is deferred initially");
+
+			// Short Pi turn runs at steps 12..13 and ends at t+500ms with turnStartStep=11, coveredStep=13
+			now += 500;
+			fs.appendFileSync(
+				path.join(logsDir, "transcript.jsonl"),
+				[
+					JSON.stringify({
+						step_index: 12,
+						source: "SYSTEM",
+						type: "SYSTEM_MESSAGE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:11Z",
+						content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T10:00:11Z sender=${convId}/task-12 priority=HIGH content=InPi\n</SYSTEM_MESSAGE>`,
+					}),
+					JSON.stringify({
+						step_index: 13,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-25T10:00:12Z",
+						content: "in-pi answer",
+					}),
+				].join("\n") + "\n",
+			);
+			watcher.suppressKnownTurns(13, 11);
+
+			// Once 2000ms elapses, pre-Pi turn 10 emits, while in-Pi turn 12 stays suppressed!
+			now += 2_000;
+			watcher.poll();
+			assert.deepEqual(
+				emitted.map((t) => t.startStep),
+				[10],
+				"short Pi turn ending during truncation wait must preserve pre-Pi turn 10 while suppressing in-Pi turn 12",
+			);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("H-2: TurnCoordinator.getActiveAgyTurnStartStep stays pinned to initial turn start across native ACP steers", async () => {
+		const sqlite = await import("node:sqlite");
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-h2-steer-step-"));
+		const geminiDir = path.join(tmpDir, ".gemini");
+		const convDir = path.join(geminiDir, DEFAULT_BRIDGE_CONFIG.appDataDirName, "conversations");
+		fs.mkdirSync(convDir, { recursive: true });
+		const sessionId = "h2-steer-sess-1";
+		const dbPath = path.join(convDir, `${sessionId}.db`);
+
+		const db = new sqlite.DatabaseSync(dbPath);
+		db.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);");
+		db.exec("INSERT INTO steps VALUES (0, 14, 3), (1, 15, 3), (2, 101, 3), (3, 15, 3);");
+		db.close();
+
+		try {
+			const binPath = writeMockAgy(
+				tmpDir,
+				"mock-h2-steer.mjs",
+				`
+import * as readline from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+const dbPath = ${JSON.stringify(dbPath)};
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let promptCount = 0;
+let firstPromptId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: ${JSON.stringify(sessionId)},
+        configOptions: [
+          { id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+        ],
+      },
+    });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    promptCount++;
+    if (promptCount === 1) {
+      firstPromptId = msg.id;
+      // Write steps 4..9 into SQLite while turn is active, then emit a mirror tool call so Pi loops with a steer!
+      const w = new DatabaseSync(dbPath);
+      w.exec("INSERT INTO steps VALUES (4, 14, 3), (5, 15, 3), (8, 101, 3), (9, 15, 3);");
+      w.close();
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: ${JSON.stringify(sessionId)},
+          update: { sessionUpdate: "tool_call", toolCallId: "tc-h2-1", title: "run_command", kind: "execute", status: "completed" },
+        },
+      });
+    } else {
+      // Second prompt (native ACP steer) completes the turn
+      if (firstPromptId !== null) {
+        send({ jsonrpc: "2.0", id: firstPromptId, result: { stopReason: "cancelled" } });
+        firstPromptId = null;
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: ${JSON.stringify(sessionId)},
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "steered done" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  } else if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+			);
+			const pm = new AcpProcessManager();
+			const broker = new AgyTurnMirrorBroker();
+			const isExtApi = (v: object): v is ExtensionAPI =>
+				"getAllTools" in v && "appendEntry" in v && "getSessionName" in v;
+			const piStub = {
+				getAllTools: () => [],
+				appendEntry: () => {},
+				getSessionName: () => undefined,
+				setSessionName: () => {},
+				events: { emit: () => {}, on: () => () => {} },
+			};
+			if (!isExtApi(piStub)) throw new Error("invalid pi stub");
+			const cfg = makeConfig(tmpDir, binPath);
+			const coordinator = new TurnCoordinator(piStub, pm, broker, cfg);
+			const tools = createAgyMirrorToolDefinitions(broker, () => {});
+			const { ctx } = createMinimalCtx(tmpDir, { sessionId: "pi-h2", hasUI: false });
+			coordinator.setActiveContext(ctx);
+			const model: Model<"antigravity-acp"> = {
+				id: "gemini-4-neon",
+				name: "Gemini 4 Neon",
+				api: "antigravity-acp",
+				provider: "antigravity",
+				baseUrl: "local://antigravity-acp",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_048_576,
+				maxTokens: 65_536,
+			};
+			try {
+				const u1: UserMessage = { role: "user", content: "start", timestamp: 1 };
+				const a1 = await coordinator
+					.streamSimple(model, normalizeContext({ messages: [u1], tools }), { sessionId: "pi-h2" })
+					.result();
+				assert.equal(a1.stopReason, "toolUse");
+				assert.equal(
+					coordinator.getActiveAgyTurnStartStep(sessionId),
+					3,
+					"initial active turn start step must be 3 before steer",
+				);
+
+				// Send a steer message on step 2 of the same turn — SQLite MAX(idx) is now 9,
+				// but getActiveAgyTurnStartStep MUST stay pinned to 3 so steps 8..9 stay suppressed!
+				const toolCall = a1.content.find((b) => b.type === "toolCall");
+				assert.ok(toolCall && toolCall.type === "toolCall");
+				const toolResult = {
+					role: "toolResult" as const,
+					toolCallId: toolCall.id,
+					toolName: toolCall.name,
+					content: [{ type: "text" as const, text: "ok" }],
+					isError: false,
+					timestamp: 2,
+				};
+				const steerMsg: UserMessage = { role: "user", content: "steer now", timestamp: 3 };
+				let observedDuringSteer: number | undefined;
+				const stream2 = coordinator.streamSimple(
+					model,
+					normalizeContext({ messages: [u1, a1, toolResult, steerMsg], tools }),
+					{
+						sessionId: "pi-h2",
+						onPayload: () => {
+							observedDuringSteer = coordinator.getActiveAgyTurnStartStep(sessionId);
+						},
+					},
+				);
+				const a2 = await stream2.result();
+				assert.equal(a2.stopReason, "stop");
+				assert.equal(
+					observedDuringSteer,
+					3,
+					"getActiveAgyTurnStartStep must stay pinned to initial step 3 even after native ACP steer when SQLite is at step 9",
+				);
+				assert.equal(
+					coordinator.getLastAgyTurnStartStep(sessionId),
+					3,
+					"completed turn start step must record initial step 3",
+				);
+			} finally {
+				await coordinator.dispose();
+			}
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+});
+
+
 

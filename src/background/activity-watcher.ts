@@ -790,11 +790,11 @@ export class AgyActivityWatcher {
 	 * A turn that is still open ended with it. `coveredStep` is agy's newest step, which
 	 * the transcript can still lack. Returns the step up to which all turns are over.
 	 */
-	suppressKnownTurns(coveredStep = -1): number {
+	suppressKnownTurns(coveredStep = -1, turnStartStep?: number): number {
 		let activity: AgyActivity;
 		try {
 			this.transcript.read();
-			this.overStep = coveredStep;
+			this.overStep = Math.max(this.overStep, coveredStep);
 			for (const step of this.transcript.steps.keys()) this.overStep = Math.max(this.overStep, step);
 			this.activityDirty = true;
 			activity = this.refresh();
@@ -802,6 +802,16 @@ export class AgyActivityWatcher {
 			return this.overStep;
 		}
 		for (const turn of activity.turns) {
+			// Preserve already-finished pre-Pi autonomous turns (for example, truncated turns still
+			// waiting for transcript_full.jsonl) that started at or before the Pi turn's initial step.
+			if (
+				turnStartStep !== undefined &&
+				turnStartStep >= 0 &&
+				turn.state !== "running" &&
+				turn.startStep <= turnStartStep
+			) {
+				continue;
+			}
 			this.emittedTurns.add(turn.startStep);
 			this.truncatedTurnWait.delete(turn.startStep);
 		}
@@ -823,7 +833,7 @@ export class AgyActivityWatcher {
 		for (const turn of activity.turns) {
 			if (turn.state === "running" || turn.startStep <= baseline) continue;
 			if (this.emittedTurns.has(turn.startStep)) continue;
-			if (turn.startStep <= this.overStep || this.options.alreadyRecorded?.(turn.startStep)) {
+			if (this.options.alreadyRecorded?.(turn.startStep)) {
 				this.emittedTurns.add(turn.startStep);
 				this.truncatedTurnWait.delete(turn.startStep);
 				continue;

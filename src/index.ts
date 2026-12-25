@@ -178,24 +178,32 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 				if (!releaseLock) {
 					return applyCachedSnapshot(readCachedCatalog());
 				}
-				const rechecked = readCachedCatalog();
-				if (isCatalogCacheFresh(rechecked) || probeCoordinator.isShutdown) {
-					releaseLock();
-					return applyCachedSnapshot(rechecked);
+				let handedOff = false;
+				try {
+					const rechecked = readCachedCatalog();
+					if (isCatalogCacheFresh(rechecked) || probeCoordinator.isShutdown) {
+						return applyCachedSnapshot(rechecked);
+					}
+					const cwd = process.cwd();
+					handedOff = true;
+					// Ownership of releaseLock transfers into probeLiveAntigravityCatalog so the
+					// lock is never dropped while the underlying probe process is still alive.
+					const snapshot = await probeLiveAntigravityCatalog(
+						processManager,
+						coordinator.config,
+						cwd,
+						{ signal: refreshCtx.signal, force: false, releaseLock },
+					);
+					if (snapshot.tier) {
+						coordinator.setLatestTier(snapshot.tier);
+					}
+					currentModels = snapshot.models;
+					return snapshot.models;
+				} finally {
+					if (!handedOff) {
+						releaseLock();
+					}
 				}
-				// Ownership of releaseLock transfers into probeLiveAntigravityCatalog so the
-				// lock is never dropped while the underlying probe process is still alive.
-				const snapshot = await probeLiveAntigravityCatalog(
-					processManager,
-					coordinator.config,
-					process.cwd(),
-					{ signal: refreshCtx.signal, force: false, releaseLock },
-				);
-				if (snapshot.tier) {
-					coordinator.setLatestTier(snapshot.tier);
-				}
-				currentModels = snapshot.models;
-				return snapshot.models;
 			}
 			const snapshot = await probeLiveAntigravityCatalog(
 				processManager,

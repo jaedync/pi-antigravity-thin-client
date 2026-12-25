@@ -1486,14 +1486,15 @@ export class AgyTurnMirrorBroker {
 			}
 
 			const selectedLabel = await uiCtx.ui.select(promptTitle, labels, { signal });
+			const liveCallState = callState ?? (callId ? this.calls.get(callId) : undefined);
 			if (!selectedLabel) {
 				if (isUserInput) {
 					const recorded = [makeQuestionAnswer(promptTitle, [], "cancelled")];
-					if (callState) {
-						callState.questions = recorded;
-						callState.questionsFinalized = true;
-						if (callState.onUpdate && !callState.completed) {
-							callState.onUpdate(this.buildToolResult(callState));
+					if (liveCallState) {
+						liveCallState.questions = recorded;
+						liveCallState.questionsFinalized = true;
+						if (liveCallState.onUpdate && !liveCallState.completed) {
+							liveCallState.onUpdate(this.buildToolResult(liveCallState));
 						}
 					} else if (callId || params.sessionId) {
 						this.enqueuePendingQuestions(params.sessionId, callId, recorded);
@@ -1506,11 +1507,11 @@ export class AgyTurnMirrorBroker {
 			if (!chosen) return { outcome: { outcome: "cancelled" } };
 			if (isUserInput) {
 				const recorded = [makeQuestionAnswer(promptTitle, [selectedLabel], "answered")];
-				if (callState) {
-					callState.questions = recorded;
-					callState.questionsFinalized = true;
-					if (callState.onUpdate && !callState.completed) {
-						callState.onUpdate(this.buildToolResult(callState));
+				if (liveCallState) {
+					liveCallState.questions = recorded;
+					liveCallState.questionsFinalized = true;
+					if (liveCallState.onUpdate && !liveCallState.completed) {
+						liveCallState.onUpdate(this.buildToolResult(liveCallState));
 					}
 				} else if (callId || params.sessionId) {
 					this.enqueuePendingQuestions(params.sessionId, callId, recorded);

@@ -366,6 +366,8 @@ interface ActiveTurnPump {
 	lastStepUsedSlicePool: boolean;
 	/** Read-only SQLite `steps` MAX(idx) watermark captured right before sending `session/prompt`. */
 	turnStartStepIdx: number;
+	/** Initial SQLite `steps` MAX(idx) captured once when this Pi turn began (stable across ACP steers). */
+	initialTurnStartStepIdx: number;
 	/** Wall-clock timestamp of the most recent prompt activity update (for the inactivity watchdog). */
 	lastActivityAtMs: number;
 	/** Monotonic sequence of `session/prompt` requests sent on this turn (native ACP steering advances it). */
@@ -456,6 +458,8 @@ interface ManagedSessionLedger {
 	anchoredTranscriptDigest?: string;
 	/** Fork: SQLite step watermark captured before the first `session/prompt` of the current turn. */
 	lastPromptStartStepIdx?: number;
+	/** Fork: initial SQLite step index before the most recent Pi-owned turn began. */
+	lastTurnStartStepIdx?: number;
 	/** Fork: highest SQLite step index observed when the most recent Pi-owned turn finished. */
 	lastTurnEndStepIdx?: number;
 }
@@ -1097,8 +1101,13 @@ export class TurnCoordinator {
 	getActiveAgyTurnStartStep(agySessionId: string): number | undefined {
 		const ledger = this.ledgersByAgyId.get(agySessionId);
 		if (!ledger?.activePump) return undefined;
-		const startStep = ledger.activePump.turnStartStepIdx;
+		const startStep = ledger.activePump.initialTurnStartStepIdx;
 		return startStep >= 0 ? startStep : undefined;
+	}
+
+	/** Step index immediately before the latest completed Pi turn began on this conversation. */
+	getLastAgyTurnStartStep(agySessionId: string): number | undefined {
+		return this.ledgersByAgyId.get(agySessionId)?.lastTurnStartStepIdx;
 	}
 
 	/** Highest SQLite step index observed when the latest Pi-owned turn ended on this conversation. */
@@ -1107,10 +1116,14 @@ export class TurnCoordinator {
 	}
 
 	private finishActivePump(ledger: ManagedSessionLedger): void {
+		const initialStartStep = ledger.activePump?.initialTurnStartStepIdx;
 		this.clearSteerYieldTimer(ledger.activePump);
 		this.turnWaitStatus.clear(ledger.piSessionKey);
 		this.forgetQueuedSteers(ledger);
 		const maxStep = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
+		if (initialStartStep !== undefined && initialStartStep >= 0) {
+			ledger.lastTurnStartStepIdx = initialStartStep;
+		}
 		if (maxStep >= 0) {
 			ledger.lastTurnEndStepIdx = Math.max(ledger.lastTurnEndStepIdx ?? -1, maxStep);
 		}
@@ -3838,6 +3851,9 @@ export class TurnCoordinator {
 		const promptSeq = ++pump.promptSeq;
 		pump.finished = false;
 		pump.turnStartStepIdx = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
+		if (pump.initialTurnStartStepIdx < 0) {
+			pump.initialTurnStartStepIdx = pump.turnStartStepIdx;
+		}
 		if (ledger.lastPromptStartStepIdx === undefined) {
 			ledger.lastPromptStartStepIdx = pump.turnStartStepIdx;
 		}
@@ -3949,6 +3965,7 @@ export class TurnCoordinator {
 			lastStepProjectionSynced: isProjectionSynced,
 			lastStepUsedSlicePool: false,
 			turnStartStepIdx: -1,
+			initialTurnStartStepIdx: -1,
 			lastActivityAtMs: now,
 			promptSeq: 0,
 			lastContentChunkAtMs: 0,

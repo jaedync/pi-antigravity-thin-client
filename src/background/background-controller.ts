@@ -34,6 +34,7 @@ export interface BackgroundCoordinatorLike {
 	isAgySessionAlive(agySessionId: string): boolean;
 	isAgyTurnActive?(agySessionId: string): boolean;
 	getActiveAgyTurnStartStep?(agySessionId: string): number | undefined;
+	getLastAgyTurnStartStep?(agySessionId: string): number | undefined;
 	getLastAgyTurnEndStep?(agySessionId: string): number | undefined;
 }
 
@@ -349,10 +350,11 @@ export class BackgroundActivityController {
 	 */
 	noteTurnEnded(agySessionId: string): void {
 		const coveredStep = this.coordinator.getLastAgyTurnEndStep?.(agySessionId);
+		const turnStartStep = this.coordinator.getLastAgyTurnStartStep?.(agySessionId);
 		const prev = this.overSteps.get(agySessionId) ?? -1;
 		const watcher = this.watcher;
 		if (watcher && watcher.agySessionId === agySessionId) {
-			const suppressed = watcher.suppressKnownTurns(coveredStep);
+			const suppressed = watcher.suppressKnownTurns(coveredStep, turnStartStep);
 			this.overSteps.set(agySessionId, Math.max(prev, suppressed));
 			return;
 		}
@@ -407,7 +409,14 @@ export class BackgroundActivityController {
 			if (activeStart === undefined || turn.startStep > activeStart) return;
 		}
 		const coveredStep = this.coordinator.getLastAgyTurnEndStep?.(agySessionId);
-		if (coveredStep !== undefined && turn.startStep <= coveredStep) return;
+		const lastTurnStart = this.coordinator.getLastAgyTurnStartStep?.(agySessionId);
+		if (
+			coveredStep !== undefined &&
+			turn.startStep <= coveredStep &&
+			(lastTurnStart === undefined || turn.startStep > lastTurnStart)
+		) {
+			return;
+		}
 		const ctx = this.coordinator.getActiveContext();
 		if (!ctx || ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
 		let piSessionId: string | undefined;

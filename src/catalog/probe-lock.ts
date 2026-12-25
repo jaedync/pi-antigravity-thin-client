@@ -131,11 +131,9 @@ function unlinkIfMatchingLock(lockPath: string, expected: LockIdentity): boolean
 		if (stat.dev !== expected.dev || stat.ino !== expected.ino) {
 			return false;
 		}
-		if (expected.token !== undefined) {
-			const raw = fs.readFileSync(fd, "utf8");
-			if (parseToken(raw) !== expected.token) {
-				return false;
-			}
+		const raw = fs.readFileSync(fd, "utf8");
+		if (parseToken(raw) !== expected.token) {
+			return false;
 		}
 	} catch {
 		return false;
