@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
   workflow_dispatch:
   # The tag release calls these same gates for its exact commit.
   workflow_call:
@@ -13,10 +14,48 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # PRs share a group per PR so a new commit cancels the superseded run.
+  # Pushes to main and manual runs get a group per run so none are dropped.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        id: deps
+        with:
+          path: node_modules
+          key: deps-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}
+      - if: steps.deps.outputs.cache-hit != 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache/restore@v4
+        id: tsc-cache
+        with:
+          path: ${{ runner.temp }}/tsc.tsbuildinfo
+          key: tsc-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: tsc-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}-
+      - env:
+          TSC_BUILDINFO: ${{ runner.temp }}/tsc.tsbuildinfo
+        run: node ./node_modules/typescript/bin/tsc --noEmit --incremental --tsBuildInfoFile "$TSC_BUILDINFO"
+      - name: Checks leave the repository unchanged
+        shell: bash
+        run: test -z "$(git status --porcelain --untracked-files=all)"
+      - if: ${{ github.ref == 'refs/heads/main' && steps.tsc-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/tsc.tsbuildinfo
+          key: tsc-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+
   check:
     name: Check (${{ matrix.os }}, Node ${{ matrix.node }})
     strategy:
@@ -25,15 +64,22 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run check
+      - uses: actions/cache@v4
+        id: deps
+        with:
+          path: node_modules
+          key: deps-${{ runner.os }}-${{ runner.arch }}-node${{ matrix.node }}-${{ hashFiles('package-lock.json') }}
+      - if: steps.deps.outputs.cache-hit != 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
       - name: Checks leave the repository unchanged
         shell: bash
         run: test -z "$(git status --porcelain --untracked-files=all)"
@@ -41,9 +87,11 @@ jobs:
   package:
     name: Packed package loads in Pi
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -62,9 +110,11 @@ jobs:
   changesets:
     name: Changesets
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -77,17 +127,21 @@ jobs:
   workflows:
     name: Workflow syntax
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - uses: docker://rhysd/actionlint:1.7.7
 
   audit:
     name: npm audit
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -96,9 +150,11 @@ jobs:
   lifecycle-scripts:
     name: No install lifecycle scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - name: Refuse install-time scripts in the package
         run: |
           node -e '
