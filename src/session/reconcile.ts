@@ -145,17 +145,121 @@ function canonicalizeMessage(msg: UserMessage | AssistantMessage | ToolResultMes
 	};
 }
 
+interface CachedCanonicalLine {
+	readonly contentRef: unknown;
+	readonly contentLen: number;
+	readonly line: string;
+}
+
+interface DigestChainEntry {
+	readonly msg: UserMessage | AssistantMessage | ToolResultMessage;
+	readonly contentRef: unknown;
+	readonly contentLen: number;
+	readonly hash?: crypto.Hash;
+}
+
+const canonicalLineCache = new WeakMap<object, CachedCanonicalLine>();
+const DIGEST_CHECKPOINT_STRIDE = 16;
+const MAX_DIGEST_CHAINS = 2;
+const recentDigestChains: DigestChainEntry[][] = [];
+
+function messageContentMeta(msg: UserMessage | AssistantMessage | ToolResultMessage): {
+	contentRef: unknown;
+	contentLen: number;
+} {
+	if (msg.role === "toolResult") {
+		return {
+			contentRef: `${msg.toolCallId}:${msg.toolName}:${msg.isError ? 1 : 0}`,
+			contentLen: 0,
+		};
+	}
+	return { contentRef: msg.content, contentLen: msg.content.length };
+}
+
+function getCanonicalMessageLine(msg: UserMessage | AssistantMessage | ToolResultMessage): string {
+	const { contentRef, contentLen } = messageContentMeta(msg);
+	const cached = canonicalLineCache.get(msg);
+	if (cached && cached.contentRef === contentRef && cached.contentLen === contentLen) {
+		return cached.line;
+	}
+	const line = `${JSON.stringify(canonicalizeMessage(msg))}\n`;
+	canonicalLineCache.set(msg, { contentRef, contentLen, line });
+	return line;
+}
+
 /**
  * 计算有序可见消息列表的确定性 SHA-256 摘要（忽略时间戳与统计噪音）。
  */
 export function computeTranscriptDigest(
 	visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
 ): string {
-	const hash = crypto.createHash("sha256");
-	for (const msg of visibleMessages) {
-		hash.update(`${JSON.stringify(canonicalizeMessage(msg))}\n`);
+	const count = visibleMessages.length;
+	if (count === 0) {
+		return crypto.createHash("sha256").digest("hex");
 	}
-	return hash.digest("hex");
+
+	let bestChain: DigestChainEntry[] | undefined;
+	let bestMatchedLen = 0;
+
+	for (const chain of recentDigestChains) {
+		const maxCheck = Math.min(count, chain.length);
+		if (maxCheck <= bestMatchedLen) continue;
+		let matched = 0;
+		let lastCheckpointLen = 0;
+		for (let i = 0; i < maxCheck; i++) {
+			const msg = visibleMessages[i];
+			const entry = chain[i];
+			if (entry.msg !== msg) break;
+			const meta = messageContentMeta(msg);
+			if (entry.contentRef !== meta.contentRef || entry.contentLen !== meta.contentLen) break;
+			matched = i + 1;
+			if (entry.hash) {
+				lastCheckpointLen = matched;
+			}
+		}
+		if (lastCheckpointLen > bestMatchedLen) {
+			bestMatchedLen = lastCheckpointLen;
+			bestChain = chain;
+		}
+	}
+
+	const hash =
+		bestChain && bestMatchedLen > 0 && bestChain[bestMatchedLen - 1].hash
+			? bestChain[bestMatchedLen - 1].hash!.copy()
+			: crypto.createHash("sha256");
+
+	const nextChain: DigestChainEntry[] =
+		bestChain && bestMatchedLen > 0 ? bestChain.slice(0, bestMatchedLen) : [];
+
+	for (let i = bestMatchedLen; i < count; i++) {
+		const msg = visibleMessages[i];
+		const meta = messageContentMeta(msg);
+		hash.update(getCanonicalMessageLine(msg));
+		const keepCheckpoint =
+			i === count - 1 ||
+			i >= count - 4 ||
+			(i + 1) % DIGEST_CHECKPOINT_STRIDE === 0;
+		nextChain.push({
+			msg,
+			contentRef: meta.contentRef,
+			contentLen: meta.contentLen,
+			...(keepCheckpoint ? { hash: hash.copy() } : {}),
+		});
+	}
+
+	const digest = hash.digest("hex");
+	if (count <= 4_096) {
+		const existingIdx = bestChain ? recentDigestChains.indexOf(bestChain) : -1;
+		if (existingIdx !== -1 && bestMatchedLen === bestChain?.length) {
+			recentDigestChains[existingIdx] = nextChain;
+		} else {
+			recentDigestChains.unshift(nextChain);
+			if (recentDigestChains.length > MAX_DIGEST_CHAINS) {
+				recentDigestChains.pop();
+			}
+		}
+	}
+	return digest;
 }
 
 const SUMMARY_USER_HINT_PATTERN =

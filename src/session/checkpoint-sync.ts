@@ -473,6 +473,151 @@ export function parseStepPayloadPlannedToolCount(stepPayload: Uint8Array): numbe
 	return 0;
 }
 
+/** 一次只读 SQLite 打开同时读取 `steps` 与 `gen_metadata` 的最大 `idx` 水位（新建会话无记录时均为 `-1`） */
+export async function readCurrentSqliteWatermarks(
+	config: BridgeConfig,
+	agySessionId: string,
+): Promise<{ maxStepIdx: number; maxGenIdx: number }> {
+	if (!agySessionId) return { maxStepIdx: -1, maxGenIdx: -1 };
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return { maxStepIdx: -1, maxGenIdx: -1 };
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return { maxStepIdx: -1, maxGenIdx: -1 };
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true);
+		const row = db
+			.prepare(
+				"SELECT (SELECT COALESCE(MAX(idx), -1) FROM steps) AS maxStepIdx, (SELECT COALESCE(MAX(idx), -1) FROM gen_metadata) AS maxGenIdx",
+			)
+			.get() as { maxStepIdx?: number; maxGenIdx?: number } | undefined;
+		return {
+			maxStepIdx: typeof row?.maxStepIdx === "number" ? row.maxStepIdx : -1,
+			maxGenIdx: typeof row?.maxGenIdx === "number" ? row.maxGenIdx : -1,
+		};
+	} catch {
+		return { maxStepIdx: -1, maxGenIdx: -1 };
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+export interface SqliteStepTelemetryOptions {
+	afterStepIdx: number;
+	afterGenIdx: number;
+	includePlannedToolCount: boolean;
+	includeUpstream: boolean;
+	retryDelaysMs?: readonly number[];
+}
+
+export interface SqliteStepTelemetryResult {
+	latestGen?: SqliteGenerationUsage;
+	upstream?: SqliteUpstreamQueryResult;
+}
+
+function readLatestGenerationUsageFromDb(
+	db: import("node:sqlite").DatabaseSync,
+	afterStepIdx: number,
+	includePlannedToolCount: boolean,
+): SqliteGenerationUsage | undefined {
+	const sql = includePlannedToolCount
+		? "SELECT idx, metadata, step_payload FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 1"
+		: "SELECT idx, metadata FROM steps WHERE step_type = 15 AND status NOT IN (4, 5, 6, 7, 8, 12) AND idx > ? AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 1";
+	const row = db.prepare(sql).get(afterStepIdx) as
+		| { idx: number; metadata?: Uint8Array | null; step_payload?: Uint8Array | null }
+		| undefined;
+	if (!row?.metadata || row.metadata.byteLength === 0) return undefined;
+	const usage = parseStepMetadataGenerationUsage(row.metadata, row.idx);
+	if (!usage) return undefined;
+	if (includePlannedToolCount && row.step_payload && row.step_payload.byteLength > 0) {
+		const toolCount = parseStepPayloadPlannedToolCount(row.step_payload);
+		if (toolCount > 0) {
+			usage.plannedToolCalls = toolCount;
+		}
+	}
+	return usage;
+}
+
+function readUpstreamRequestsFromDb(
+	db: import("node:sqlite").DatabaseSync,
+	afterGenIdx: number,
+): SqliteUpstreamQueryResult {
+	const rows = db
+		.prepare("SELECT idx FROM gen_metadata WHERE idx > ? ORDER BY idx")
+		.all(afterGenIdx) as Array<{ idx: number }>;
+	const selectData = db.prepare("SELECT data FROM gen_metadata WHERE idx = ?");
+	const snapshots: SqliteUpstreamRequestSnapshot[] = [];
+	for (const { idx } of rows) {
+		const row = selectData.get(idx) as { data?: Uint8Array | null } | undefined;
+		const snapshot = row?.data?.length
+			? parseGenMetadataUpstreamRequest(row.data, idx)
+			: undefined;
+		if (snapshot) snapshots.push(snapshot);
+	}
+	return { snapshots, maxGenIdx: rows.at(-1)?.idx ?? afterGenIdx };
+}
+
+/**
+ * Coalesces per-step SQLite `steps` generation usage and `gen_metadata` upstream snapshot reads
+ * into a single read-only `DatabaseSync` handle per attempt.
+ */
+export async function readSqliteStepTelemetry(
+	config: BridgeConfig,
+	agySessionId: string,
+	options: SqliteStepTelemetryOptions,
+): Promise<SqliteStepTelemetryResult> {
+	if (!agySessionId) return {};
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return {};
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return {};
+
+	const probeOnce = (): SqliteStepTelemetryResult => {
+		let db: import("node:sqlite").DatabaseSync | undefined;
+		try {
+			db = openSqliteWithTimeout(sqlite, dbPath, true);
+			const latestGen = readLatestGenerationUsageFromDb(
+				db,
+				options.afterStepIdx,
+				options.includePlannedToolCount,
+			);
+			const upstream = options.includeUpstream
+				? readUpstreamRequestsFromDb(db, options.afterGenIdx)
+				: undefined;
+			return { latestGen, upstream };
+		} catch {
+			return {};
+		} finally {
+			try {
+				db?.close();
+			} catch {
+				// 忽略
+			}
+		}
+	};
+
+	const first = probeOnce();
+	if (first.latestGen !== undefined) {
+		return first;
+	}
+	const retryDelays = options.retryDelaysMs ?? [25, 50];
+	let last = first;
+	for (const delay of retryDelays) {
+		await new Promise((r) => setTimeout(r, delay));
+		const next = probeOnce();
+		last = next;
+		if (next.latestGen !== undefined) {
+			return next;
+		}
+	}
+	return last;
+}
+
 /** 读取指定会话当前 `steps` 表的最大 `idx`（新建会话尚无记录时返回 `-1`），用于在 `session/resume` 时定位起始水位 */
 export async function readCurrentMaxSqliteStepIdx(
 	config: BridgeConfig,

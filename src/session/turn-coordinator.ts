@@ -105,11 +105,11 @@ import {
 	hasIncompleteSqliteConversationSchema,
 	hasLocalConversationDb,
 	hasValidAgentMetadataBlob,
-	readCurrentMaxSqliteGenIdx,
 	readCurrentMaxSqliteStepIdx,
+	readCurrentSqliteWatermarks,
+	readSqliteStepTelemetry,
 	readSqliteUpstreamRequestsSince,
-	readSqliteGenerationUsagesSince,
-	readSqliteGenerationUsagesSinceWithRetry,
+	type SqliteUpstreamQueryResult,
 	waitForSqliteToolStepsSettled,
 } from "./checkpoint-sync.ts";
 import { checkAgyConversationSinceAnchor, countUserInputStepsSince } from "./agy-resume.ts";
@@ -951,7 +951,8 @@ export class TurnCoordinator {
 		}
 		const timer = setTimeout(() => {
 			this.earlySteerTimers.delete(key);
-			if (this.trySendQueuedSteerEarly(ledger)) return;
+			const outcome = this.trySendQueuedSteerEarly(ledger);
+			if (outcome === "sent" || outcome === "stop") return;
 			if (this.mirrorBroker.hasExecutingCalls(ledger.agySessionId)) {
 				this.scheduleEarlySteerFlush(ledger, attemptsLeft - 1);
 			}
@@ -971,22 +972,27 @@ export class TurnCoordinator {
 	 * - not while Pi holds an older steer that cannot go early (steerOrderBlocked);
 	 * - only with Pi's `steeringMode` "all", so the next step boundary delivers Pi's copy.
 	 */
-	private trySendQueuedSteerEarly(ledger: ManagedSessionLedger): boolean {
+	private trySendQueuedSteerEarly(ledger: ManagedSessionLedger): "sent" | "retry" | "stop" {
 		const key = ledger.piSessionKey;
 		const queued = this.queuedSteers.get(key);
-		if (!queued || queued.length === 0) return false;
-		if (ledger.earlySentSteers?.length) return false;
-		if (this.steerOrderBlocked.has(key)) return false;
+		if (!queued || queued.length === 0) return "stop";
+		if (ledger.earlySentSteers?.length) return "retry";
+		if (this.steerOrderBlocked.has(key)) return "stop";
 		const pump = ledger.activePump;
-		if (ledger.toolMode !== "agy-tools" || !ledger.conn.isAlive || !pump || pump.finished) return false;
-		if (this.activeStreamSteps > 0 || this.activeDialogDepth > 0) return false;
-		if (!this.mirrorBroker.hasExecutingCalls(ledger.agySessionId)) return false;
+		if (ledger.toolMode !== "agy-tools" || !ledger.conn.isAlive || !pump || pump.finished) {
+			return "stop";
+		}
+		if (this.activeStreamSteps > 0 || this.activeDialogDepth > 0) return "retry";
+		if (!this.mirrorBroker.hasExecutingCalls(ledger.agySessionId)) return "retry";
 		const piStillHoldsIt = this.earlySteerPendingChecks.get(key);
 		if (!piStillHoldsIt || !piStillHoldsIt()) {
 			this.queuedSteers.delete(key);
-			return false;
+			return "stop";
 		}
-		if (this.steeringModeReader() !== "all") return false;
+		if (this.steeringModeReader() !== "all") {
+			this.queuedSteers.delete(key);
+			return "stop";
+		}
 		const [steer, ...rest] = queued;
 		this.startTrackedSessionPrompt(ledger, pump, {
 			sessionId: ledger.agySessionId,
@@ -1004,7 +1010,7 @@ export class TurnCoordinator {
 		} else {
 			this.queuedSteers.delete(key);
 		}
-		return true;
+		return "sent";
 	}
 
 	/**
@@ -1962,13 +1968,17 @@ export class TurnCoordinator {
 						await this.discardWedgedLedger(existing);
 						// 驱逐后直接跳至第 3 步重建，绝不穿透落入 2c 对已销毁 ledger 执行操作
 					} else {
+						const watermarks = await readCurrentSqliteWatermarks(
+							this.currentConfig,
+							existing.agySessionId,
+						);
 						existing.lastConsumedStepIdx = Math.max(
 							existing.lastConsumedStepIdx,
-							await readCurrentMaxSqliteStepIdx(this.currentConfig, existing.agySessionId),
+							watermarks.maxStepIdx,
 						);
 						existing.lastReportedUpstreamGenIdx = Math.max(
 							existing.lastReportedUpstreamGenIdx,
-							await readCurrentMaxSqliteGenIdx(this.currentConfig, existing.agySessionId),
+							watermarks.maxGenIdx,
 						);
 						this.httpMcpBridge.clearSessionCancelled(existing.agySessionId);
 						await this.executePromptOnLedger(
@@ -2381,14 +2391,12 @@ export class TurnCoordinator {
 			ledger.appliedModelValue = undefined;
 			ledger.appliedThoughtLevel = undefined;
 			ledger.appliedExecMode = undefined;
-			ledger.lastConsumedStepIdx = await readCurrentMaxSqliteStepIdx(
+			const resumedWatermarks = await readCurrentSqliteWatermarks(
 				this.currentConfig,
 				resumed.sessionId,
 			);
-			ledger.lastReportedUpstreamGenIdx = await readCurrentMaxSqliteGenIdx(
-				this.currentConfig,
-				resumed.sessionId,
-			);
+			ledger.lastConsumedStepIdx = resumedWatermarks.maxStepIdx;
+			ledger.lastReportedUpstreamGenIdx = resumedWatermarks.maxGenIdx;
 			ledger.pendingPreloadedTurns = plan.preloadedTurns;
 			return plan.finalPromptBlocks;
 		} catch {
@@ -3570,14 +3578,18 @@ export class TurnCoordinator {
 				this.latestTier = tier;
 			}
 
-			const initialMaxStepIdx = await readCurrentMaxSqliteStepIdx(
-				this.currentConfig,
-				sessionInfo.sessionId,
-			);
-			const initialMaxGenIdx = await readCurrentMaxSqliteGenIdx(
-				this.currentConfig,
-				sessionInfo.sessionId,
-			);
+			const { maxStepIdx: initialMaxStepIdx, maxGenIdx: initialMaxGenIdx } =
+				await readCurrentSqliteWatermarks(this.currentConfig, sessionInfo.sessionId);
+
+			const initialConfigOptions = sessionInfo.configOptions ?? [];
+			const initialModelValue =
+				findConfigOption(initialConfigOptions, "model")?.currentValue || undefined;
+			const initialThoughtLevel =
+				findConfigOption(initialConfigOptions, "thought_level")?.currentValue || undefined;
+			const initialExecMode =
+				findConfigOption(initialConfigOptions, "mode")?.currentValue ||
+				sessionInfo.modes?.currentModeId ||
+				undefined;
 
 			const ledger: ManagedSessionLedger = Object.assign(ledgerDraft, {
 				piSessionKey: params.piSessionKey,
@@ -3592,7 +3604,10 @@ export class TurnCoordinator {
 				toolsDigest: params.toolsDigest,
 				mountDigest: params.mountDigest,
 				toolMode: this.currentConfig.toolMode,
-				configOptions: sessionInfo.configOptions ?? [],
+				configOptions: initialConfigOptions,
+				appliedModelValue: initialModelValue,
+				appliedThoughtLevel: initialThoughtLevel,
+				appliedExecMode: initialExecMode,
 				availableModels: sessionInfo.models?.availableModels ?? [],
 				availableModeIds: collectAvailableModeIds(
 					sessionInfo.modes?.availableModes,
@@ -4229,8 +4244,21 @@ export class TurnCoordinator {
 				}
 				let stepUsage: Usage;
 				if (writer.hasEmittedAnyDelta) {
-					stepUsage = await this.buildIntermediateStepUsage(ledger, pump, writer);
-					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, { status: 200 });
+					const { usage, prefetchedUpstream } = await this.buildIntermediateStepUsage(
+						ledger,
+						pump,
+						writer,
+						Boolean(options?.onResponse),
+					);
+					stepUsage = usage;
+					await this.emitUpstreamTelemetryForStep(
+						ledger,
+						pump,
+						model,
+						options,
+						{ status: 200 },
+						prefetchedUpstream,
+					);
 				} else {
 					stepUsage = createZeroUsage();
 				}
@@ -4332,10 +4360,21 @@ export class TurnCoordinator {
 						return;
 					}
 
-					const mirrorUsage = await this.buildIntermediateStepUsage(ledger, pump, writer);
-					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
-						status: 200,
-					});
+					const { usage: mirrorUsage, prefetchedUpstream: mirrorUpstream } =
+						await this.buildIntermediateStepUsage(
+							ledger,
+							pump,
+							writer,
+							Boolean(options?.onResponse),
+						);
+					await this.emitUpstreamTelemetryForStep(
+						ledger,
+						pump,
+						model,
+						options,
+						{ status: 200 },
+						mirrorUpstream,
+					);
 					writer.finishWithToolUse(mirrorUsage);
 					return;
 				}
@@ -4403,10 +4442,21 @@ export class TurnCoordinator {
 					return;
 				}
 
-				const mcpUsage = await this.buildIntermediateStepUsage(ledger, pump, writer);
-				await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
-					status: 200,
-				});
+				const { usage: mcpUsage, prefetchedUpstream: mcpUpstream } =
+					await this.buildIntermediateStepUsage(
+						ledger,
+						pump,
+						writer,
+						Boolean(options?.onResponse),
+					);
+				await this.emitUpstreamTelemetryForStep(
+					ledger,
+					pump,
+					model,
+					options,
+					{ status: 200 },
+					mcpUpstream,
+				);
 				writer.finishWithToolUse(mcpUsage);
 				return;
 			}
@@ -4510,15 +4560,22 @@ export class TurnCoordinator {
 					);
 				}
 
-				const calibratedUsage = await this.buildFinalStepUsage(
+				const { usage: calibratedUsage, prefetchedUpstream: finalUpstream } =
+					await this.buildFinalStepUsage(
+						ledger,
+						pump,
+						writer,
+						item.response.usage,
+						Boolean(options?.onResponse),
+					);
+				await this.emitUpstreamTelemetryForStep(
 					ledger,
 					pump,
-					writer,
-					item.response.usage,
+					model,
+					options,
+					{ status: 200 },
+					finalUpstream,
 				);
-				await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
-					status: 200,
-				});
 				const { quotaError } = writer.finishTurn(
 					item.response.stopReason,
 					calibratedUsage,
@@ -4612,12 +4669,15 @@ export class TurnCoordinator {
 		model: Model<Api>,
 		options: SimpleStreamOptions | undefined,
 		params: { status: number },
+		prefetchedUpstream?: SqliteUpstreamQueryResult,
 	): Promise<void> {
 		if (!options?.onResponse) return;
 		const wasAwaiting = pump.awaitingUpstreamTelemetry;
 		pump.awaitingUpstreamTelemetry = false;
 
-		const hasDb = hasLocalConversationDb(this.currentConfig, ledger.agySessionId);
+		const hasDb =
+			prefetchedUpstream !== undefined ||
+			hasLocalConversationDb(this.currentConfig, ledger.agySessionId);
 		if (!hasDb && !wasAwaiting) {
 			return;
 		}
@@ -4629,9 +4689,19 @@ export class TurnCoordinator {
 				? [15]
 				: [20, 40];
 		const lastGenIdx = ledger.lastReportedUpstreamGenIdx;
-		const query = hasDb
-			? await readSqliteUpstreamRequestsSince(this.currentConfig, ledger.agySessionId, lastGenIdx, retryDelays)
-			: { maxGenIdx: lastGenIdx, snapshots: [] };
+		let query: SqliteUpstreamQueryResult;
+		if (prefetchedUpstream && (prefetchedUpstream.maxGenIdx > lastGenIdx || retryDelays.length === 0)) {
+			query = prefetchedUpstream;
+		} else {
+			query = hasDb
+				? await readSqliteUpstreamRequestsSince(
+						this.currentConfig,
+						ledger.agySessionId,
+						lastGenIdx,
+						retryDelays,
+					)
+				: { maxGenIdx: lastGenIdx, snapshots: [] };
+		}
 		ledger.lastReportedUpstreamGenIdx = query.maxGenIdx;
 
 		if (query.snapshots.length > 0) {
@@ -4703,29 +4773,27 @@ export class TurnCoordinator {
 		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
 		writer: StepStreamWriter,
-	): Promise<Usage> {
+		includeUpstream = false,
+	): Promise<{ usage: Usage; prefetchedUpstream?: SqliteUpstreamQueryResult }> {
 		const hasPendingSlices =
 			ledger.pendingGenSlicePool !== undefined &&
 			ledger.pendingGenSlicePool.remainingSlices > 0;
-		const dbGens = hasPendingSlices
-			? await readSqliteGenerationUsagesSince(
-					this.currentConfig,
-					ledger.agySessionId,
-					ledger.lastConsumedStepIdx,
-				)
-			: await readSqliteGenerationUsagesSinceWithRetry(
-					this.currentConfig,
-					ledger.agySessionId,
-					ledger.lastConsumedStepIdx,
-					[20, 40],
-				);
+		const telemetry = await readSqliteStepTelemetry(this.currentConfig, ledger.agySessionId, {
+			afterStepIdx: ledger.lastConsumedStepIdx,
+			afterGenIdx: ledger.lastReportedUpstreamGenIdx,
+			includePlannedToolCount: true,
+			includeUpstream,
+			retryDelaysMs: hasPendingSlices ? [] : [20, 40],
+		});
+		const lastGen = telemetry.latestGen;
+		const prefetchedUpstream = telemetry.upstream;
 
 		const liveWindowUsed =
 			typeof ledger.usedTokens === "number" && ledger.usedTokens > 0
 				? Math.floor(ledger.usedTokens)
 				: 0;
 
-		if (dbGens.length > 0) {
+		if (lastGen) {
 			// 新生成已落盘，丢弃上一生成未耗尽的旧切片池，绝不跨生成混算污染当次缓存命中率
 			ledger.pendingGenSlicePool = undefined;
 			pump.hasSqliteGenTelemetry = true;
@@ -4735,7 +4803,6 @@ export class TurnCoordinator {
 			}
 
 			// 始终以最新一条真实生成作为本步归因，避免多行叠加混算导致虚假均值命中率
-			const lastGen = dbGens[dbGens.length - 1];
 			ledger.lastConsumedStepIdx = lastGen.stepIdx;
 
 			const genInput = lastGen.inputTokens;
@@ -4797,25 +4864,31 @@ export class TurnCoordinator {
 
 				const stepOut = Math.max(1, genOutput - resOut);
 				return {
-					input: genInput - resIn,
-					output: stepOut,
-					cacheRead: genCacheRead - resCr,
-					cacheWrite: genCacheWrite - resCw,
-					reasoning: hasThought ? Math.min(stepOut, thoughtSum) : undefined,
-					totalTokens: effectiveWindow,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					usage: {
+						input: genInput - resIn,
+						output: stepOut,
+						cacheRead: genCacheRead - resCr,
+						cacheWrite: genCacheWrite - resCw,
+						reasoning: hasThought ? Math.min(stepOut, thoughtSum) : undefined,
+						totalTokens: effectiveWindow,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					prefetchedUpstream,
 				};
 			}
 
 			const finalStepOut = Math.max(1, genOutput);
 			return {
-				input: genInput,
-				output: finalStepOut,
-				cacheRead: genCacheRead,
-				cacheWrite: genCacheWrite,
-				reasoning: hasThought ? Math.min(finalStepOut, thoughtSum) : undefined,
-				totalTokens: effectiveWindow,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				usage: {
+					input: genInput,
+					output: finalStepOut,
+					cacheRead: genCacheRead,
+					cacheWrite: genCacheWrite,
+					reasoning: hasThought ? Math.min(finalStepOut, thoughtSum) : undefined,
+					totalTokens: effectiveWindow,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				prefetchedUpstream,
 			};
 		}
 
@@ -4842,12 +4915,15 @@ export class TurnCoordinator {
 					ledger.pendingGenSlicePool = undefined;
 				}
 				return {
-					input: takeIn,
-					output: takeOut,
-					cacheRead: takeCr,
-					cacheWrite: takeCw,
-					totalTokens: win,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					usage: {
+						input: takeIn,
+						output: takeOut,
+						cacheRead: takeCr,
+						cacheWrite: takeCw,
+						totalTokens: win,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					prefetchedUpstream,
 				};
 			}
 
@@ -4859,16 +4935,19 @@ export class TurnCoordinator {
 						? Math.max(1, Math.min(100, Math.round(100 * ledger.lastObservedCacheRatio)))
 						: 0;
 				return {
-					input: 100 - cr,
-					output: 0,
-					cacheRead: cr,
-					cacheWrite: 0,
-					totalTokens: win,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					usage: {
+						input: 100 - cr,
+						output: 0,
+						cacheRead: cr,
+						cacheWrite: 0,
+						totalTokens: win,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					prefetchedUpstream,
 				};
 			}
 
-			return createZeroUsage();
+			return { usage: createZeroUsage(), prefetchedUpstream };
 		}
 
 		pump.intermediateStepCount++;
@@ -4885,13 +4964,16 @@ export class TurnCoordinator {
 
 		if (liveWindowUsed === 0 && ledger.cachedPrefixTokens === 0) {
 			return {
-				input: 0,
-				output,
-				cacheRead: 0,
-				cacheWrite: 0,
-				reasoning: thought,
-				totalTokens: output,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				usage: {
+					input: 0,
+					output,
+					cacheRead: 0,
+					cacheWrite: 0,
+					reasoning: thought,
+					totalTokens: output,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				prefetchedUpstream,
 			};
 		}
 
@@ -4908,13 +4990,16 @@ export class TurnCoordinator {
 		ledger.cachedPrefixTokens = Math.max(prevCachedPrefix, totalTokens);
 
 		return {
-			input,
-			output,
-			cacheRead,
-			cacheWrite: 0,
-			reasoning: thought,
-			totalTokens,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			usage: {
+				input,
+				output,
+				cacheRead,
+				cacheWrite: 0,
+				reasoning: thought,
+				totalTokens,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			prefetchedUpstream,
 		};
 	}
 
@@ -4928,7 +5013,8 @@ export class TurnCoordinator {
 		pump: ActiveTurnPump,
 		writer: StepStreamWriter,
 		acpUsage?: AcpPromptUsage,
-	): Promise<Usage> {
+		includeUpstream = false,
+	): Promise<{ usage: Usage; prefetchedUpstream?: SqliteUpstreamQueryResult }> {
 		const raw = convertAcpUsageToPiUsage(acpUsage);
 		const rawPromptTotal = raw.input + raw.cacheRead + raw.cacheWrite;
 
@@ -4937,17 +5023,19 @@ export class TurnCoordinator {
 				? Math.floor(ledger.usedTokens)
 				: undefined;
 
-		const dbGens = await readSqliteGenerationUsagesSinceWithRetry(
-			this.currentConfig,
-			ledger.agySessionId,
-			ledger.lastConsumedStepIdx,
-		);
+		const telemetry = await readSqliteStepTelemetry(this.currentConfig, ledger.agySessionId, {
+			afterStepIdx: ledger.lastConsumedStepIdx,
+			afterGenIdx: ledger.lastReportedUpstreamGenIdx,
+			includePlannedToolCount: false,
+			includeUpstream,
+		});
+		const lastGen = telemetry.latestGen;
+		const prefetchedUpstream = telemetry.upstream;
 
-		if (dbGens.length > 0) {
+		if (lastGen) {
 			// 新生成已落盘，丢弃上一生成未耗尽的旧切片池并取最新一条真实生成，确保末步命中率与输出 100% 纯净
 			ledger.pendingGenSlicePool = undefined;
 			pump.hasSqliteGenTelemetry = true;
-			const lastGen = dbGens[dbGens.length - 1];
 			ledger.lastConsumedStepIdx = lastGen.stepIdx;
 
 			const promptSum =
@@ -4964,15 +5052,18 @@ export class TurnCoordinator {
 
 			const hasThought = lastGen.thoughtTokens !== undefined;
 			return {
-				input: lastGen.inputTokens,
-				output: lastGen.outputTokens,
-				cacheRead: lastGen.cacheReadTokens,
-				cacheWrite: lastGen.cacheWriteTokens,
-				reasoning: hasThought
-					? Math.min(lastGen.outputTokens, lastGen.thoughtTokens!)
-					: undefined,
-				totalTokens: effectiveWindow,
-				cost: raw.cost,
+				usage: {
+					input: lastGen.inputTokens,
+					output: lastGen.outputTokens,
+					cacheRead: lastGen.cacheReadTokens,
+					cacheWrite: lastGen.cacheWriteTokens,
+					reasoning: hasThought
+						? Math.min(lastGen.outputTokens, lastGen.thoughtTokens!)
+						: undefined,
+					totalTokens: effectiveWindow,
+					cost: raw.cost,
+				},
+				prefetchedUpstream,
 			};
 		}
 
@@ -4980,12 +5071,15 @@ export class TurnCoordinator {
 			const carry = this.drainPendingSlicePool(ledger);
 			if (carry.input + carry.cacheRead + carry.cacheWrite + carry.output > 0) {
 				return {
-					input: carry.input,
-					output: carry.output,
-					cacheRead: carry.cacheRead,
-					cacheWrite: carry.cacheWrite,
-					totalTokens: liveWindowUsed ?? carry.windowTotal,
-					cost: raw.cost,
+					usage: {
+						input: carry.input,
+						output: carry.output,
+						cacheRead: carry.cacheRead,
+						cacheWrite: carry.cacheWrite,
+						totalTokens: liveWindowUsed ?? carry.windowTotal,
+						cost: raw.cost,
+					},
+					prefetchedUpstream,
 				};
 			}
 			// 若末步 SQLite WAL 延迟落盘或遇到锁冲突导致 dbGens 为空，回退至下方末步估算与缓存命中率对齐，
@@ -4995,7 +5089,7 @@ export class TurnCoordinator {
 				raw.output === 0 &&
 				ledger.lastObservedCacheRatio === undefined
 			) {
-				return createZeroUsage();
+				return { usage: createZeroUsage(), prefetchedUpstream };
 			}
 		}
 
@@ -5020,13 +5114,16 @@ export class TurnCoordinator {
 				const input = Math.max(0, promptBudget - cacheRead);
 				ledger.cachedPrefixTokens = liveWindowUsed;
 				return {
-					input,
-					output: cappedOutput,
-					cacheRead,
-					cacheWrite: 0,
-					reasoning: raw.reasoning !== undefined ? Math.min(raw.reasoning, cappedOutput) : undefined,
-					totalTokens: input + cacheRead + cappedOutput,
-					cost: raw.cost,
+					usage: {
+						input,
+						output: cappedOutput,
+						cacheRead,
+						cacheWrite: 0,
+						reasoning: raw.reasoning !== undefined ? Math.min(raw.reasoning, cappedOutput) : undefined,
+						totalTokens: input + cacheRead + cappedOutput,
+						cost: raw.cost,
+					},
+					prefetchedUpstream,
 				};
 			}
 
@@ -5039,7 +5136,7 @@ export class TurnCoordinator {
 							totalTokens: rawPromptTotal + effectiveOutput,
 						};
 			ledger.cachedPrefixTokens = liveWindowUsed ?? finalSingle.totalTokens;
-			return finalSingle;
+			return { usage: finalSingle, prefetchedUpstream };
 		}
 
 		// 情况 B：无本地库时的多步终态回退，仅按末步自身估算输出记账，不倒灌整轮累计余量
@@ -5064,13 +5161,16 @@ export class TurnCoordinator {
 		ledger.cachedPrefixTokens = totalTokens;
 
 		return {
-			input,
-			output,
-			cacheRead,
-			cacheWrite: 0,
-			reasoning: thought,
-			totalTokens,
-			cost: raw.cost,
+			usage: {
+				input,
+				output,
+				cacheRead,
+				cacheWrite: 0,
+				reasoning: thought,
+				totalTokens,
+				cost: raw.cost,
+			},
+			prefetchedUpstream,
 		};
 	}
 

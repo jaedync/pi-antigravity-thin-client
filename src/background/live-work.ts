@@ -74,7 +74,9 @@ export class LiveWork {
 	private heldSinceMs: number | undefined;
 	private lost: readonly { readonly task: LiveTask; readonly atMs: number }[] = [];
 	private running: readonly LiveTask[] = [];
-	private written: { readonly record: LiveWorkRecord; readonly atMs: number } | undefined;
+	private written:
+		| { readonly record: LiveWorkRecord; readonly json: string; readonly atMs: number }
+		| undefined;
 	private failed = false;
 	private beat: NodeJS.Timeout | undefined;
 	private lossTimer: NodeJS.Timeout | undefined;
@@ -200,11 +202,12 @@ export class LiveWork {
 		if (!records || !session.interactive) return;
 		const { piSessionId, agySessionId } = session;
 		const record: LiveWorkRecord = { version: 1, piSessionId, agySessionId, pid: process.pid, ended: false, tasks, ownTurn };
-		const isSame = JSON.stringify(this.written?.record) === JSON.stringify(record);
+		const recordJson = JSON.stringify(record);
+		const isSame = this.written?.json === recordJson;
 		if (isSame && now - (this.written?.atMs ?? 0) < TOUCH_MS) return;
 		this.disk(() => {
 			if (!isSame || !records.touch(piSessionId, record, now)) records.write(piSessionId, record, now);
-			this.written = { record, atMs: now };
+			this.written = { record, json: recordJson, atMs: now };
 		});
 	}
 

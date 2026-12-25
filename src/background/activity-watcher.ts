@@ -159,8 +159,46 @@ class TranscriptReader {
 	}
 }
 
+interface StatFingerprint {
+	ino: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+function sameStat(a: StatFingerprint | undefined, b: fs.BigIntStats): boolean {
+	return (
+		a !== undefined &&
+		a.ino === b.ino &&
+		a.size === b.size &&
+		a.mtimeNs === b.mtimeNs &&
+		a.ctimeNs === b.ctimeNs
+	);
+}
+
 /** Adds new `messages/*.json` notes of a conversation to `cache` (keyed by file name). Returns true when any new message was cached. */
-function readTaskMessages(dir: string, cache: Map<string, TaskMessage>): boolean {
+function readTaskMessages(
+	dir: string,
+	cache: Map<string, TaskMessage>,
+	dirStatCache?: Map<string, StatFingerprint>,
+): boolean {
+	if (dirStatCache) {
+		try {
+			const st = fs.statSync(dir, { bigint: true });
+			if (sameStat(dirStatCache.get(dir), st)) {
+				return false;
+			}
+			dirStatCache.set(dir, {
+				ino: st.ino,
+				size: st.size,
+				mtimeNs: st.mtimeNs,
+				ctimeNs: st.ctimeNs,
+			});
+		} catch {
+			dirStatCache.delete(dir);
+			return false;
+		}
+	}
 	let names: string[];
 	try {
 		names = fs.readdirSync(dir);
@@ -245,6 +283,9 @@ export class AgyActivityWatcher {
 	private readonly messages = new Map<string, TaskMessage>();
 	private readonly subagentRecords = new Map<string, SubagentRecord>();
 	private readonly subagentRawByFile = new Map<string, string>();
+	private readonly subagentFileStatByName = new Map<string, StatFingerprint>();
+	private subagentDirStat: StatFingerprint | undefined;
+	private subagentDirFiles: string[] = [];
 	private readonly subagentRecordVersion = new Map<string, number>();
 	private readonly subagentStatusCache = new Map<
 		string,
@@ -259,6 +300,8 @@ export class AgyActivityWatcher {
 	>();
 	private swarmRecords: SwarmMemberRecord[] = [];
 	private lastSwarmRaw: string | undefined;
+	private lastSwarmStat: StatFingerprint | undefined;
+	private readonly messageDirStatCache = new Map<string, StatFingerprint>();
 	private readonly swarmStatusCache = new Map<
 		string,
 		{
@@ -377,7 +420,11 @@ export class AgyActivityWatcher {
 		}
 		try {
 			reader.read();
-			readTaskMessages(path.join(brainDir, conversationId, ".system_generated", "messages"), messages);
+			readTaskMessages(
+				path.join(brainDir, conversationId, ".system_generated", "messages"),
+				messages,
+				this.messageDirStatCache,
+			);
 		} catch {
 			// Read again on the next poll.
 		}
@@ -389,8 +436,17 @@ export class AgyActivityWatcher {
 		};
 	}
 
+	private evictKilledChildData(conversationId: string, lastAtMs: number | undefined): void {
+		if (lastAtMs !== undefined && this.isRecent(lastAtMs)) return;
+		this.childReaders.delete(conversationId);
+		this.childMessages.delete(conversationId);
+	}
+
 	/** Subagents agy started in this conversation, newest last. */
-	subagents(skipParentTranscriptRead = false): SubagentStatus[] {
+	subagents(
+		skipParentTranscriptRead = false,
+		excludeIds?: ReadonlySet<string>,
+	): SubagentStatus[] {
 		if (!skipParentTranscriptRead) {
 			if (this.transcript.read()) {
 				this.activityDirty = true;
@@ -402,9 +458,16 @@ export class AgyActivityWatcher {
 		let parentSteps: TranscriptStep[] | undefined;
 		const result: SubagentStatus[] = [];
 		for (const record of this.subagentRecords.values()) {
+			if (excludeIds?.has(record.conversationId)) continue;
 			const recordVersion = this.subagentRecordVersion.get(record.conversationId) ?? 0;
-			const child = this.readChildData(record.conversationId);
 			const cached = this.subagentStatusCache.get(record.conversationId);
+			const isKilled = record.state === "SUBAGENT_STATE_KILLED";
+			if (isKilled && cached && cached.recordVersion === recordVersion) {
+				this.evictKilledChildData(record.conversationId, cached.status.lastAtMs);
+				result.push(cached.status);
+				continue;
+			}
+			const child = this.readChildData(record.conversationId);
 			const parentCompatible =
 				cached !== undefined &&
 				cached.usedFullParent === usedFullParent &&
@@ -420,6 +483,9 @@ export class AgyActivityWatcher {
 				cached.childMessageCount === child.messageCount &&
 				parentCompatible
 			) {
+				if (isKilled) {
+					this.evictKilledChildData(record.conversationId, cached.status.lastAtMs);
+				}
 				result.push(cached.status);
 				continue;
 			}
@@ -440,6 +506,9 @@ export class AgyActivityWatcher {
 				usedFullParent,
 				status,
 			});
+			if (isKilled) {
+				this.evictKilledChildData(record.conversationId, status.lastAtMs);
+			}
 			result.push(status);
 		}
 		return result.sort((a, b) => (a.startedAtMs ?? 0) - (b.startedAtMs ?? 0));
@@ -448,15 +517,24 @@ export class AgyActivityWatcher {
 	private deriveSwarmMembers(records: readonly SwarmMemberRecord[]): SwarmMemberStatus[] {
 		const result: SwarmMemberStatus[] = [];
 		for (const record of records) {
-			const child = this.readChildData(record.conversationId);
 			const recordKey = JSON.stringify(record);
 			const cached = this.swarmStatusCache.get(record.conversationId);
+			const isKilled = record.desiredState === "KILLED" || record.phase === "KILLED";
+			if (isKilled && cached && cached.recordKey === recordKey) {
+				this.evictKilledChildData(record.conversationId, cached.status.lastAtMs);
+				result.push(cached.status);
+				continue;
+			}
+			const child = this.readChildData(record.conversationId);
 			if (
 				cached &&
 				cached.recordKey === recordKey &&
 				cached.childTranscriptVersion === child.transcriptVersion &&
 				cached.childMessageCount === child.messageCount
 			) {
+				if (isKilled) {
+					this.evictKilledChildData(record.conversationId, cached.status.lastAtMs);
+				}
 				result.push(cached.status);
 				continue;
 			}
@@ -471,6 +549,9 @@ export class AgyActivityWatcher {
 				childMessageCount: child.messageCount,
 				status,
 			});
+			if (isKilled) {
+				this.evictKilledChildData(record.conversationId, status.lastAtMs);
+			}
 			result.push(status);
 		}
 		return result.sort((a, b) => {
@@ -621,9 +702,8 @@ export class AgyActivityWatcher {
 		}
 
 		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
-		for (const status of this.subagents(true)) {
+		for (const status of this.subagents(true, swarmConversationIds)) {
 			observedChildIds.add(status.conversationId);
-			if (swarmConversationIds.has(status.conversationId)) continue;
 			if (status.state === "working") {
 				recordSilentActivity(status.lastAtMs ?? status.startedAtMs);
 			}
@@ -664,8 +744,8 @@ export class AgyActivityWatcher {
 			(member) => member.state === "working",
 		);
 		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
-		const workingSubagents = this.subagents(true).filter(
-			(status) => !swarmConversationIds.has(status.conversationId) && status.state === "working",
+		const workingSubagents = this.subagents(true, swarmConversationIds).filter(
+			(status) => status.state === "working",
 		);
 		const total = blockingTasks.length + workingSubagents.length + workingSwarm.length;
 		let singleLabel: string | undefined;
@@ -784,8 +864,7 @@ export class AgyActivityWatcher {
 		const swarmConversationIds = new Set(swarmRecords.map((record) => record.conversationId));
 		let subagents: SubagentStatus[] = [];
 		try {
-			subagents = this.subagents(true).filter((status) => {
-				if (swarmConversationIds.has(status.conversationId)) return false;
+			subagents = this.subagents(true, swarmConversationIds).filter((status) => {
 				if (status.state === "working") return alive;
 				return now - (status.lastAtMs ?? 0) < FINISHED_TASK_LINGER_MS;
 			});
@@ -844,17 +923,22 @@ export class AgyActivityWatcher {
 
 	private readSwarmMemberRecords(): SwarmMemberRecord[] {
 		const file = path.join(this.options.systemDir, "swarm", "members.json");
-		let stat: fs.Stats;
+		let stat: fs.BigIntStats;
 		try {
-			stat = fs.statSync(file);
+			stat = fs.statSync(file, { bigint: true });
 		} catch {
 			this.swarmRecords = [];
 			this.lastSwarmRaw = undefined;
+			this.lastSwarmStat = undefined;
 			return this.swarmRecords;
 		}
-		if (!stat.isFile() || stat.size > MAX_SWARM_MEMBERS_BYTES) {
+		if (!stat.isFile() || stat.size > BigInt(MAX_SWARM_MEMBERS_BYTES)) {
 			this.swarmRecords = [];
 			this.lastSwarmRaw = undefined;
+			this.lastSwarmStat = undefined;
+			return this.swarmRecords;
+		}
+		if (sameStat(this.lastSwarmStat, stat)) {
 			return this.swarmRecords;
 		}
 		let raw: string;
@@ -864,6 +948,12 @@ export class AgyActivityWatcher {
 			return this.swarmRecords;
 		}
 		if (raw === this.lastSwarmRaw) {
+			this.lastSwarmStat = {
+				ino: stat.ino,
+				size: stat.size,
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+			};
 			return this.swarmRecords;
 		}
 		try {
@@ -873,30 +963,70 @@ export class AgyActivityWatcher {
 			return this.swarmRecords;
 		}
 		this.lastSwarmRaw = raw;
+		this.lastSwarmStat = {
+			ino: stat.ino,
+			size: stat.size,
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+		};
 		this.swarmRecords = parseSwarmMembersFile(raw);
 		return this.swarmRecords;
 	}
 
 	private readSubagentRecords(): void {
 		const dir = path.join(this.options.systemDir, "subagents");
-		let names: string[];
+		let dirStat: fs.BigIntStats;
 		try {
-			names = fs.readdirSync(dir);
+			dirStat = fs.statSync(dir, { bigint: true });
 		} catch {
+			this.subagentDirStat = undefined;
+			this.subagentDirFiles = [];
 			return;
 		}
-		for (const name of names) {
-			if (!name.endsWith(".json")) continue;
+		if (!sameStat(this.subagentDirStat, dirStat)) {
+			try {
+				this.subagentDirFiles = fs.readdirSync(dir).filter((name) => name.endsWith(".json"));
+				this.subagentDirStat = {
+					ino: dirStat.ino,
+					size: dirStat.size,
+					mtimeNs: dirStat.mtimeNs,
+					ctimeNs: dirStat.ctimeNs,
+				};
+			} catch {
+				return;
+			}
+		}
+		for (const name of this.subagentDirFiles) {
+			const filePath = path.join(dir, name);
+			let fileStat: fs.BigIntStats;
+			try {
+				fileStat = fs.statSync(filePath, { bigint: true });
+			} catch {
+				continue;
+			}
+			if (sameStat(this.subagentFileStatByName.get(name), fileStat)) {
+				continue;
+			}
 			let raw: string;
 			try {
-				raw = fs.readFileSync(path.join(dir, name), "utf8");
+				raw = fs.readFileSync(filePath, "utf8");
 			} catch {
 				// A file still being written is read again on the next poll.
 				continue;
 			}
-			if (raw === this.subagentRawByFile.get(name)) continue;
+			const nextStat: StatFingerprint = {
+				ino: fileStat.ino,
+				size: fileStat.size,
+				mtimeNs: fileStat.mtimeNs,
+				ctimeNs: fileStat.ctimeNs,
+			};
+			if (raw === this.subagentRawByFile.get(name)) {
+				this.subagentFileStatByName.set(name, nextStat);
+				continue;
+			}
 			const record = parseSubagentRecord(raw);
 			if (record) {
+				this.subagentFileStatByName.set(name, nextStat);
 				this.subagentRawByFile.set(name, raw);
 				this.subagentRecords.set(record.conversationId, record);
 				this.subagentRecordVersion.set(
@@ -908,7 +1038,11 @@ export class AgyActivityWatcher {
 	}
 
 	private readMessages(): boolean {
-		return readTaskMessages(path.join(this.options.systemDir, "messages"), this.messages);
+		return readTaskMessages(
+			path.join(this.options.systemDir, "messages"),
+			this.messages,
+			this.messageDirStatCache,
+		);
 	}
 
 	private readLogTail(taskId: string): string | undefined {

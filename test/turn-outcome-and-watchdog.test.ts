@@ -1193,6 +1193,7 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 		const { binPath, logPath } = writeScenarioMockAgy(tmpRoot, {
 			availableModes: [
 				{ id: "default", name: "Default" },
+				{ id: "accept-edits", name: "Accept Edits" },
 				{ id: "plan", name: "Plan" },
 			],
 			configOptions: [
@@ -1201,17 +1202,21 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 					name: "Model",
 					category: "model",
 					type: "select",
-					currentValue: "gemini-4-neon",
-					options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+					currentValue: "gemini-3.8-flash",
+					options: [
+						{ value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+						{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+					],
 				},
 				{
 					id: "custom_mode_opt",
 					name: "Mode",
 					category: "mode",
 					type: "select",
-					currentValue: "default",
+					currentValue: "accept-edits",
 					options: [
 						{ value: "default", name: "Default" },
+						{ value: "accept-edits", name: "Accept Edits" },
 						{ value: "plan", name: "Plan" },
 					],
 				},

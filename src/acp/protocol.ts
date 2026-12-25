@@ -502,7 +502,7 @@ export interface AcpElicitationCreateResult {
 
 /** NDJSON 流式按行解析器（兼容 UTF-8 多字节跨块分片与 CRLF/LF） */
 export class NdjsonLineParser {
-	private buffer = "";
+	private pendingChunks: string[] = [];
 	private readonly onMessage: (msg: JsonRpcMessage) => void;
 	private readonly onParseError?: (rawLine: string, error: unknown) => void;
 
@@ -515,21 +515,38 @@ export class NdjsonLineParser {
 	}
 
 	push(chunk: string): void {
-		this.buffer += chunk;
-		let newlineIndex = this.buffer.indexOf("\n");
+		if (chunk.length === 0) return;
+		let start = 0;
+		let newlineIndex = chunk.indexOf("\n", start);
+		if (newlineIndex === -1) {
+			this.pendingChunks.push(chunk);
+			return;
+		}
 		while (newlineIndex !== -1) {
-			const rawLine = this.buffer.slice(0, newlineIndex).trim();
-			this.buffer = this.buffer.slice(newlineIndex + 1);
+			const segment = chunk.slice(start, newlineIndex);
+			let rawLine: string;
+			if (this.pendingChunks.length > 0) {
+				this.pendingChunks.push(segment);
+				rawLine = this.pendingChunks.join("").trim();
+				this.pendingChunks = [];
+			} else {
+				rawLine = segment.trim();
+			}
 			if (rawLine.length > 0) {
 				this.parseLine(rawLine);
 			}
-			newlineIndex = this.buffer.indexOf("\n");
+			start = newlineIndex + 1;
+			newlineIndex = chunk.indexOf("\n", start);
+		}
+		if (start < chunk.length) {
+			this.pendingChunks.push(chunk.slice(start));
 		}
 	}
 
 	flush(): void {
-		const tail = this.buffer.trim();
-		this.buffer = "";
+		if (this.pendingChunks.length === 0) return;
+		const tail = this.pendingChunks.join("").trim();
+		this.pendingChunks = [];
 		if (tail.length > 0) {
 			this.parseLine(tail);
 		}

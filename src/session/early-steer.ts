@@ -91,7 +91,29 @@ export function withoutDelivered(
 
 export type PiSteeringMode = "all" | "one-at-a-time";
 
+const steeringModeFileCache = new Map<
+	string,
+	{ ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; mode: PiSteeringMode | undefined }
+>();
+
 function readSteeringModeFrom(file: string): PiSteeringMode | undefined {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.statSync(file, { bigint: true });
+	} catch {
+		steeringModeFileCache.delete(file);
+		return undefined; // No settings file at this level.
+	}
+	const cached = steeringModeFileCache.get(file);
+	if (
+		cached &&
+		cached.ino === stat.ino &&
+		cached.size === stat.size &&
+		cached.mtimeNs === stat.mtimeNs &&
+		cached.ctimeNs === stat.ctimeNs
+	) {
+		return cached.mode;
+	}
 	let raw: string;
 	try {
 		raw = fs.readFileSync(file, "utf8");
@@ -102,12 +124,29 @@ function readSteeringModeFrom(file: string): PiSteeringMode | undefined {
 	try {
 		parsed = JSON.parse(raw);
 	} catch {
+		steeringModeFileCache.set(file, {
+			ino: stat.ino,
+			size: stat.size,
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			mode: undefined,
+		});
 		return undefined; // Pi itself ignores a settings file it cannot parse.
 	}
-	if (!parsed || typeof parsed !== "object") return undefined;
-	const settings = parsed as { steeringMode?: unknown; queueMode?: unknown };
-	const mode = settings.steeringMode ?? settings.queueMode;
-	return mode === "all" || mode === "one-at-a-time" ? mode : undefined;
+	let resolved: PiSteeringMode | undefined;
+	if (parsed && typeof parsed === "object") {
+		const settings = parsed as { steeringMode?: unknown; queueMode?: unknown };
+		const mode = settings.steeringMode ?? settings.queueMode;
+		resolved = mode === "all" || mode === "one-at-a-time" ? mode : undefined;
+	}
+	steeringModeFileCache.set(file, {
+		ino: stat.ino,
+		size: stat.size,
+		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
+		mode: resolved,
+	});
+	return resolved;
 }
 
 /**
