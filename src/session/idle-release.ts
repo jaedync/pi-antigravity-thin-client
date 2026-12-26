@@ -255,17 +255,22 @@ export class IdleAgyReleaser {
 
 	start(): void {
 		if (this.timer) return;
+		if (this.idleMinutes() <= 0) return;
 		if (this.hasProcesses && !this.hasProcesses()) return;
-		this.timer = setInterval(() => {
+		const handle = setInterval(() => {
 			this.sweep()
 				.then(() => {
-					if (this.hasProcesses && !this.hasProcesses()) {
+					if (
+						this.timer === handle &&
+						(this.idleMinutes() <= 0 || (this.hasProcesses && !this.hasProcesses()))
+					) {
 						this.stop();
 					}
 				})
 				.catch(() => {});
 		}, IDLE_RELEASE_SWEEP_MS);
-		this.timer.unref?.();
+		handle.unref?.();
+		this.timer = handle;
 	}
 
 	ensureRunning(): void {

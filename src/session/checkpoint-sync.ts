@@ -1144,7 +1144,8 @@ export async function waitForSqliteToolStepsSettled(
 				.get() as { busy?: number } | undefined;
 			hasRunningTool = busy?.busy === 1;
 		} catch {
-			hasRunningTool = false;
+			// Treat transient SQLITE_BUSY / lock errors as still unsettled so polling retries until deadline.
+			hasRunningTool = true;
 		} finally {
 			try {
 				db?.close();

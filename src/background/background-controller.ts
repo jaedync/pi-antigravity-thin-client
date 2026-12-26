@@ -33,6 +33,8 @@ export interface BackgroundCoordinatorLike {
 	getTelemetrySnapshot(piSessionId: string): { agySessionId?: string };
 	isAgySessionAlive(agySessionId: string): boolean;
 	isAgyTurnActive?(agySessionId: string): boolean;
+	getActiveAgyTurnStartStep?(agySessionId: string): number | undefined;
+	getLastAgyTurnStartStep?(agySessionId: string): number | undefined;
 	getLastAgyTurnEndStep?(agySessionId: string): number | undefined;
 }
 
@@ -180,6 +182,8 @@ export class BackgroundActivityController {
 		if (this.liveExpiry) clearTimeout(this.liveExpiry);
 		this.liveExpiry = setTimeout(() => {
 			this.liveExpiry = undefined;
+			this.live = undefined;
+			this.clearUsagePollTimer();
 			this.render();
 		}, LIVE_STALE_MS + 100);
 		this.liveExpiry.unref?.();
@@ -222,6 +226,13 @@ export class BackgroundActivityController {
 		if (this.watcher?.agySessionId === agySessionId) return;
 		this.stop();
 		const recorded = loadRecordedStartSteps(this.recordedStepsCache, ctx, agySessionId);
+		const knownOverStep = Math.max(
+			this.overSteps.get(agySessionId) ?? -1,
+			this.coordinator.getLastAgyTurnEndStep?.(agySessionId) ?? -1,
+		);
+		if (knownOverStep >= 0) {
+			this.overSteps.set(agySessionId, knownOverStep);
+		}
 		const watcher = new AgyActivityWatcher({
 			agySessionId,
 			systemDir: path.join(
@@ -232,13 +243,14 @@ export class BackgroundActivityController {
 			),
 			isAlive: () => this.coordinator.isAgySessionAlive(agySessionId),
 			isTurnActive: () => Boolean(this.coordinator.isAgyTurnActive?.(agySessionId)),
+			getActiveTurnStartStep: () => this.coordinator.getActiveAgyTurnStartStep?.(agySessionId),
 			onSnapshot: (snapshot) => {
 				if (this.watcher !== watcher) return;
 				this.snapshot = snapshot;
 				this.render();
 			},
 			onTurnFinished: (turn) => this.record(agySessionId, turn),
-			overStep: this.overSteps.get(agySessionId),
+			overStep: knownOverStep >= 0 ? knownOverStep : undefined,
 			alreadyRecorded: (startStep) => recorded.has(startStep),
 		});
 		this.watcher = watcher;
@@ -337,9 +349,18 @@ export class BackgroundActivityController {
 	 * as an out-of-turn autonomous card.
 	 */
 	noteTurnEnded(agySessionId: string): void {
+		const coveredStep = this.coordinator.getLastAgyTurnEndStep?.(agySessionId);
+		const turnStartStep = this.coordinator.getLastAgyTurnStartStep?.(agySessionId);
+		const prev = this.overSteps.get(agySessionId) ?? -1;
 		const watcher = this.watcher;
-		if (!watcher || watcher.agySessionId !== agySessionId) return;
-		this.overSteps.set(agySessionId, watcher.suppressKnownTurns(this.coordinator.getLastAgyTurnEndStep?.(agySessionId)));
+		if (watcher && watcher.agySessionId === agySessionId) {
+			const suppressed = watcher.suppressKnownTurns(coveredStep, turnStartStep);
+			this.overSteps.set(agySessionId, Math.max(prev, suppressed));
+			return;
+		}
+		if (coveredStep !== undefined) {
+			this.overSteps.set(agySessionId, Math.max(prev, coveredStep));
+		}
 	}
 
 	/** Pi ends the session, and agy's process with it: what runs now is on record for the next Pi. */
@@ -383,9 +404,19 @@ export class BackgroundActivityController {
 
 	private record(agySessionId: string, turn: AutonomousTurn): void {
 		if (this.watcher?.agySessionId !== agySessionId) return;
-		if (this.coordinator.isAgyTurnActive?.(agySessionId)) return;
+		if (this.coordinator.isAgyTurnActive?.(agySessionId)) {
+			const activeStart = this.coordinator.getActiveAgyTurnStartStep?.(agySessionId);
+			if (activeStart === undefined || turn.startStep > activeStart) return;
+		}
 		const coveredStep = this.coordinator.getLastAgyTurnEndStep?.(agySessionId);
-		if (coveredStep !== undefined && turn.startStep <= coveredStep) return;
+		const lastTurnStart = this.coordinator.getLastAgyTurnStartStep?.(agySessionId);
+		if (
+			coveredStep !== undefined &&
+			turn.startStep <= coveredStep &&
+			(lastTurnStart === undefined || turn.startStep > lastTurnStart)
+		) {
+			return;
+		}
 		const ctx = this.coordinator.getActiveContext();
 		if (!ctx || ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
 		let piSessionId: string | undefined;

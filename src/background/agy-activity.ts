@@ -1268,6 +1268,14 @@ export function deriveSwarmMemberStatus(
 
 	const killed = member.desiredState === "KILLED" || member.phase === "KILLED";
 	const parked = !killed && (member.wakeMode === "mentions" || member.wakeMode === "anything");
+	const lastToolCalls = lastPlanner?.toolCalls ?? [];
+	const endsWithSwarmWait =
+		lastToolCalls.length > 0 && lastToolCalls.at(-1)?.name === "swarm_wait";
+	const hasActiveToolCalls =
+		lastPlanner !== undefined &&
+		lastToolCalls.length > 0 &&
+		!isErrorOrCanceledStepStatus(lastPlanner.status) &&
+		!(parked && endsWithSwarmWait);
 
 	let state: SwarmMemberStatus["state"];
 	let activity: string | undefined;
@@ -1275,22 +1283,25 @@ export function deriveSwarmMemberStatus(
 	if (killed) {
 		state = "killed";
 		activity = "stopped";
-	} else if (parked) {
-		state = "parked";
-		const lastAnswer =
-			lastPlanner && lastPlanner.toolCalls.length === 0 ? firstLine(lastPlanner.content) : undefined;
-		activity = waitingText ?? lastAnswer ?? "waiting on board";
 	} else if (ordered.length === 0) {
 		const starting =
 			messages.length > 0 ||
 			member.wakeMode === "working" ||
 			(member.phase !== undefined && ACTIVE_SWARM_PHASES.has(member.phase.toUpperCase()));
-		state = starting ? "working" : "idle";
-		activity = starting ? "starting …" : undefined;
+		if (starting) {
+			state = "working";
+			activity = "starting …";
+		} else if (parked) {
+			state = "parked";
+			activity = waitingText ?? "waiting on board";
+		} else {
+			state = "idle";
+			activity = undefined;
+		}
 	} else if (!lastPlanner) {
 		state = "working";
 		activity = "starting …";
-	} else if (lastPlanner.toolCalls.length > 0 && !isErrorOrCanceledStepStatus(lastPlanner.status)) {
+	} else if (hasActiveToolCalls) {
 		state = "working";
 		if (waitingFor && waitingText && waitingFor.stepIndex > lastPlanner.index) {
 			activity = waitingText;
@@ -1311,6 +1322,11 @@ export function deriveSwarmMemberStatus(
 	} else if (waitingText) {
 		state = "working";
 		activity = waitingText;
+	} else if (parked) {
+		state = "parked";
+		const lastAnswer =
+			lastPlanner.toolCalls.length === 0 ? firstLine(lastPlanner.content) : undefined;
+		activity = lastAnswer ?? "waiting on board";
 	} else {
 		state = "idle";
 		activity = firstLine(lastPlanner.content);

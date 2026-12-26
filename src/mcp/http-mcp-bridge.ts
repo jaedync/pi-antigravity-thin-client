@@ -50,11 +50,17 @@ interface AnnouncedToolEntry {
 }
 
 interface PendingAnnouncementWaiter {
+	token: string;
 	toolName: string;
 	agySessionId?: string;
 	resolve: (matched: boolean) => void;
 	timer: ReturnType<typeof setTimeout>;
 }
+
+type McpServerState =
+	| { kind: "stopped" }
+	| { kind: "starting"; server: http.Server; promise: Promise<number>; aborted: boolean }
+	| { kind: "listening"; server: http.Server; port: number };
 
 function inferLiteralJsonType(value: unknown): string | undefined {
 	if (typeof value === "string") return "string";
@@ -416,8 +422,7 @@ export function normalizeHostToolArguments(
  * 支持多会话独立 Bearer Token 路由、JSON Schema 参数自愈校验、ACP 公告门控校验及 165s 超时预剥离。
  */
 export class LocalHttpMcpBridge {
-	private server?: http.Server;
-	private port = 0;
+	private serverState: McpServerState = { kind: "stopped" };
 	private readonly bindingsByToken = new Map<string, SessionMcpBinding>();
 	private readonly sseClientsByToken = new Map<string, Set<http.ServerResponse>>();
 	private readonly recentAnnouncements: AnnouncedToolEntry[] = [];
@@ -434,8 +439,11 @@ export class LocalHttpMcpBridge {
 	}
 
 	async ensureListening(): Promise<number> {
-		if (this.server && this.port > 0) {
-			return this.port;
+		if (this.serverState.kind === "listening") {
+			return this.serverState.port;
+		}
+		if (this.serverState.kind === "starting") {
+			return this.serverState.promise;
 		}
 
 		const srv = http.createServer((req, res) => {
@@ -455,22 +463,48 @@ export class LocalHttpMcpBridge {
 			});
 		});
 
-		await new Promise<void>((resolve, reject) => {
-			srv.once("error", reject);
+		const startingState: Extract<McpServerState, { kind: "starting" }> = {
+			kind: "starting",
+			server: srv,
+			promise: Promise.reject(new Error("uninitialized")),
+			aborted: false,
+		};
+		startingState.promise.catch(() => {});
+
+		const startPromise = new Promise<number>((resolve, reject) => {
+			const onError = (err: Error) => {
+				if (this.serverState === startingState) {
+					this.serverState = { kind: "stopped" };
+				}
+				reject(err);
+			};
+			srv.once("error", onError);
 			srv.listen(0, "127.0.0.1", () => {
-				srv.removeListener("error", reject);
+				srv.removeListener("error", onError);
+				if (startingState.aborted || this.serverState !== startingState) {
+					srv.closeIdleConnections?.();
+					srv.closeAllConnections?.();
+					srv.close(() => {
+						reject(new Error("Local HTTP MCP server disposed"));
+					});
+					return;
+				}
 				const addr = srv.address();
 				if (addr && typeof addr === "object") {
-					this.port = addr.port;
-					this.server = srv;
-					resolve();
+					this.serverState = { kind: "listening", server: srv, port: addr.port };
+					resolve(addr.port);
 				} else {
-					reject(new Error("Could not get the port of the local HTTP MCP server"));
+					this.serverState = { kind: "stopped" };
+					srv.close(() => {
+						reject(new Error("Could not get the port of the local HTTP MCP server"));
+					});
 				}
 			});
 		});
 
-		return this.port;
+		startingState.promise = startPromise;
+		this.serverState = startingState;
+		return startPromise;
 	}
 
 	/** 注册一个新的会话级 MCP 绑定并返回一次性鉴权 Token */
@@ -507,12 +541,15 @@ export class LocalHttpMcpBridge {
 					this.recentAnnouncements.splice(i, 1);
 				}
 			}
-			for (const waiter of Array.from(this.announcementWaiters)) {
-				if (waiter.agySessionId === agySessionId) {
-					clearTimeout(waiter.timer);
-					this.announcementWaiters.delete(waiter);
-					waiter.resolve(false);
-				}
+		}
+		for (const waiter of Array.from(this.announcementWaiters)) {
+			if (
+				waiter.token === token ||
+				(agySessionId !== undefined && waiter.agySessionId === agySessionId)
+			) {
+				clearTimeout(waiter.timer);
+				this.announcementWaiters.delete(waiter);
+				waiter.resolve(false);
 			}
 		}
 		const clients = this.sseClientsByToken.get(token);
@@ -536,7 +573,7 @@ export class LocalHttpMcpBridge {
 
 		for (const waiter of Array.from(this.announcementWaiters)) {
 			if (
-				(!waiter.agySessionId || waiter.agySessionId === agySessionId) &&
+				waiter.agySessionId === agySessionId &&
 				doesAnnouncementMatchTool(rawTitleOrName, waiter.toolName)
 			) {
 				clearTimeout(waiter.timer);
@@ -613,10 +650,15 @@ export class LocalHttpMcpBridge {
 		}
 		this.announcementWaiters.clear();
 
-		if (this.server) {
-			const srv = this.server;
-			this.server = undefined;
-			this.port = 0;
+		const state = this.serverState;
+		this.serverState = { kind: "stopped" };
+		if (state.kind === "starting") {
+			state.aborted = true;
+			await state.promise.catch(() => {});
+			return;
+		}
+		if (state.kind === "listening") {
+			const srv = state.server;
 			srv.closeIdleConnections?.();
 			srv.closeAllConnections?.();
 			await new Promise<void>((resolve) => srv.close(() => resolve()));
@@ -657,11 +699,12 @@ export class LocalHttpMcpBridge {
 	}
 
 	private consumeMatchingAnnouncement(toolName: string, agySessionId: string | undefined): boolean {
+		if (!agySessionId) return false;
 		const now = Date.now();
 		this.pruneExpiredAnnouncements(now);
 		const existingIdx = this.recentAnnouncements.findIndex(
 			(entry) =>
-				(!agySessionId || entry.agySessionId === agySessionId) &&
+				entry.agySessionId === agySessionId &&
 				doesAnnouncementMatchTool(entry.rawTitleOrName, toolName),
 		);
 		if (existingIdx !== -1) {
@@ -674,6 +717,7 @@ export class LocalHttpMcpBridge {
 	private waitForAnnouncementPairing(
 		toolName: string,
 		agySessionId: string | undefined,
+		token: string,
 		windowMs = 2_000,
 	): Promise<boolean> {
 		if (agySessionId && this.cancelledSessions.has(agySessionId)) {
@@ -686,14 +730,16 @@ export class LocalHttpMcpBridge {
 
 		return new Promise<boolean>((resolve) => {
 			const waiter: PendingAnnouncementWaiter = {
+				token,
 				toolName,
 				agySessionId,
 				resolve,
 				timer: setTimeout(() => {
 					this.announcementWaiters.delete(waiter);
 					// 若窗口期满后会话已被取消则拦截；若会话仍正常活跃则放行，兼容不发送前置宣告的模型分支
+					const active = this.bindingsByToken.has(token);
 					const cancelled = Boolean(agySessionId && this.cancelledSessions.has(agySessionId));
-					resolve(!cancelled);
+					resolve(active && !cancelled);
 				}, windowMs),
 			};
 			this.announcementWaiters.add(waiter);
@@ -881,7 +927,7 @@ export class LocalHttpMcpBridge {
 		}
 
 		if (method === "tools/call") {
-			await this.handleToolCallRpc(id, params, binding, res);
+			await this.handleToolCallRpc(id, params, token, binding, res);
 			return;
 		}
 
@@ -899,6 +945,7 @@ export class LocalHttpMcpBridge {
 	private async handleToolCallRpc(
 		rpcId: unknown,
 		params: Record<string, unknown>,
+		token: string,
 		binding: SessionMcpBinding,
 		res: http.ServerResponse,
 	): Promise<void> {
@@ -970,8 +1017,8 @@ export class LocalHttpMcpBridge {
 		}
 
 		// 2. ACP 公告门控校验，防止已取消旧轮次迟到调用串扰
-		const allowed = await this.waitForAnnouncementPairing(toolName, rootConvId, 450);
-		if (!allowed) {
+		const allowed = await this.waitForAnnouncementPairing(toolName, rootConvId, token, 450);
+		if (!allowed || this.bindingsByToken.get(token) !== binding) {
 			binding.onRejectedCall?.(toolName);
 			res.writeHead(200);
 			res.end(

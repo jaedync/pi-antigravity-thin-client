@@ -15,6 +15,7 @@ import {
 	type AcpProcessManager,
 	AcpRpcError,
 } from "../acp/process-manager.ts";
+import { tryAcquireCatalogProbeLock } from "./probe-lock.ts";
 import {
 	type AcpAvailableModel,
 	type AcpConfigOption,
@@ -502,10 +503,20 @@ export function writeCachedCatalog(
 }
 
 const CATALOG_FRESH_TTL_MS = 15_000;
+
+interface InFlightCatalogProbe {
+	promise: Promise<DiscoveredCatalogSnapshot>;
+	settled: Promise<void>;
+	controller: AbortController;
+	waiters: number;
+	settledDone: boolean;
+	lockReleasers: Array<() => void>;
+}
+
 const liveProbeStateByCachePath = new Map<
 	string,
 	{
-		inFlight?: Promise<DiscoveredCatalogSnapshot>;
+		inFlight?: InFlightCatalogProbe;
 		lastSnapshot?: DiscoveredCatalogSnapshot;
 		lastAt: number;
 	}
@@ -581,9 +592,10 @@ export function removeEmptyProbeSessionFiles(config: BridgeConfig, sessionId: st
 async function probePerModelThoughtLevels(
 	conn: AcpClientConnection,
 	sessionRes: AcpSessionNewResult,
+	signal?: AbortSignal,
 ): Promise<Map<string, EffortSuffix[]>> {
 	const probed = new Map<string, EffortSuffix[]>();
-	if (!sessionRes.sessionId) return probed;
+	if (!sessionRes.sessionId || signal?.aborted) return probed;
 
 	const modelConfigOpt = findConfigOption(sessionRes.configOptions, "model");
 	if (!modelConfigOpt) return probed;
@@ -614,7 +626,7 @@ async function probePerModelThoughtLevels(
 	}
 
 	for (const modelId of modelsToProbe) {
-		if (!conn.isAlive) break;
+		if (!conn.isAlive || signal?.aborted) break;
 		try {
 			const res = await conn.request<AcpSetConfigOptionResult>(
 				"session/set_config_option",
@@ -623,7 +635,7 @@ async function probePerModelThoughtLevels(
 					configId: modelConfigOpt.id,
 					value: modelId,
 				},
-				{ timeoutMs: 8_000 },
+				{ timeoutMs: 8_000, signal },
 			);
 			if (Array.isArray(res?.configOptions)) {
 				const thoughtOpt = findConfigOption(res.configOptions, "thought_level");
@@ -633,6 +645,9 @@ async function probePerModelThoughtLevels(
 				probed.set(modelId, efforts);
 			}
 		} catch (error) {
+			if (signal?.aborted) {
+				break;
+			}
 			if (error instanceof AcpRpcError && error.code === -32601) {
 				break;
 			}
@@ -648,6 +663,124 @@ export interface ProbeCatalogOptions {
 	force?: boolean;
 	/** 可选环境变量覆盖（主要用于隔离模型缓存写入目录，避免测试覆写用户全局缓存） */
 	env?: NodeJS.ProcessEnv;
+	/**
+	 * Optional cross-process lock releaser transferred to the underlying probe.
+	 * Released only after the underlying probe process closes/evicts (never early on caller abort).
+	 */
+	releaseLock?: () => void;
+}
+
+function safeReleaseAll(releasers: Array<() => void>): void {
+	const copy = releasers.splice(0, releasers.length);
+	for (const release of copy) {
+		try {
+			release();
+		} catch {
+			// Ignore lock release failures
+		}
+	}
+}
+
+/**
+ * Coordinates background/foreground catalog probes against extension session epochs and shutdown.
+ */
+export class CatalogProbeCoordinator {
+	private lifecycle: "active" | "shutdown" = "active";
+	private epoch = 0;
+	private activeController?: AbortController;
+	private activeProbe?: Promise<void>;
+
+	get isShutdown(): boolean {
+		return this.lifecycle === "shutdown";
+	}
+
+	get currentEpoch(): number {
+		return this.epoch;
+	}
+
+	beginSession(): number {
+		if (this.lifecycle === "shutdown") {
+			return -1;
+		}
+		this.epoch++;
+		return this.epoch;
+	}
+
+	isSessionCurrent(epoch: number): boolean {
+		return this.lifecycle === "active" && epoch === this.epoch;
+	}
+
+	startBackgroundProbe(params: {
+		epoch: number;
+		cachePath: string;
+		isCacheFresh: () => boolean;
+		onFreshCache?: () => void;
+		run: (signal: AbortSignal, releaseLock: () => void) => Promise<void>;
+	}): boolean {
+		if (!this.isSessionCurrent(params.epoch)) {
+			return false;
+		}
+		const releaseLock = tryAcquireCatalogProbeLock(params.cachePath);
+		if (!releaseLock) {
+			return false;
+		}
+		let handedOff = false;
+		try {
+			if (!this.isSessionCurrent(params.epoch) || params.isCacheFresh()) {
+				params.onFreshCache?.();
+				return false;
+			}
+			this.activeController?.abort(new Error("Superseded by newer catalog probe"));
+			const controller = new AbortController();
+			this.activeController = controller;
+			handedOff = true;
+			let lockReleased = false;
+			const guardedRelease = () => {
+				if (lockReleased) return;
+				lockReleased = true;
+				releaseLock();
+			};
+			const task = params
+				.run(controller.signal, guardedRelease)
+				.catch(() => {})
+				.finally(() => {
+					if (this.activeController === controller) {
+						this.activeController = undefined;
+					}
+					if (this.activeProbe === task) {
+						this.activeProbe = undefined;
+					}
+				});
+			this.activeProbe = task;
+			return true;
+		} finally {
+			if (!handedOff) {
+				releaseLock();
+			}
+		}
+	}
+
+	beginShutdown(): void {
+		this.lifecycle = "shutdown";
+		this.epoch++;
+		this.activeController?.abort(new Error("Extension shutting down"));
+		this.activeController = undefined;
+	}
+
+	async waitForSettled(env?: NodeJS.ProcessEnv): Promise<void> {
+		const cacheKey = resolveModelCachePath(env);
+		const pending: Array<Promise<void>> = [];
+		if (this.activeProbe) {
+			pending.push(this.activeProbe);
+		}
+		const inFlight = liveProbeStateByCachePath.get(cacheKey)?.inFlight;
+		if (inFlight) {
+			pending.push(inFlight.settled);
+		}
+		if (pending.length > 0) {
+			await Promise.allSettled(pending);
+		}
+	}
 }
 
 /**
@@ -666,75 +799,154 @@ export async function probeLiveAntigravityCatalog(
 			: (signalOrOptions ?? {});
 
 	if (opts.signal?.aborted) {
+		opts.releaseLock?.();
 		throw opts.signal.reason ?? new Error("Model discovery cancelled");
 	}
 
 	const cacheKey = resolveModelCachePath(opts.env);
-	let state = liveProbeStateByCachePath.get(cacheKey);
-	if (
-		!opts.force &&
-		state?.lastSnapshot &&
-		Date.now() - state.lastAt < CATALOG_FRESH_TTL_MS
-	) {
-		return state.lastSnapshot;
-	}
 
-	if (!state) {
-		state = { lastAt: 0 };
-		liveProbeStateByCachePath.set(cacheKey, state);
-	}
+	while (true) {
+		if (opts.signal?.aborted) {
+			opts.releaseLock?.();
+			throw opts.signal.reason ?? new Error("Model discovery cancelled");
+		}
 
-	let inFlight = state.inFlight;
-	if (!inFlight) {
-		const targetState = state;
-		inFlight = (async () => {
-			const hadPooledConn = processManager.hasPooledConnection(config, undefined);
-			const conn = await processManager.acquire(config, undefined);
-			let sessionRes: AcpSessionNewResult | undefined;
+		let state = liveProbeStateByCachePath.get(cacheKey);
+		if (
+			!opts.force &&
+			state?.lastSnapshot &&
+			Date.now() - state.lastAt < CATALOG_FRESH_TTL_MS
+		) {
+			opts.releaseLock?.();
+			return state.lastSnapshot;
+		}
+
+		if (!state) {
+			state = { lastAt: 0 };
+			liveProbeStateByCachePath.set(cacheKey, state);
+		}
+
+		let entry = state.inFlight;
+		if (entry && entry.controller.signal.aborted) {
+			// Do not attach a fresh caller to a dying probe whose previous waiters all aborted.
 			try {
-				sessionRes = await conn.request<AcpSessionNewResult>(
-					"session/new",
-					{
-						cwd,
-						mcpServers: [],
-					},
-					{ timeoutMs: 20_000 },
-				);
-
-				const probedEffortsByModel = await probePerModelThoughtLevels(conn, sessionRes);
-				const { models, modelEfforts } = aggregateAcpModels(
-					sessionRes.models?.availableModels ?? [],
-					sessionRes.configOptions ?? [],
-					probedEffortsByModel,
-				);
-				const snapshot: DiscoveredCatalogSnapshot = {
-					version: 1,
-					updatedAt: Date.now(),
-					tier: sessionRes._meta?.antigravity?.tier,
-					models: models.length > 0 ? models : getSeedModels(),
-					modelEfforts,
-				};
-				writeCachedCatalog(snapshot, opts.env);
-				targetState.lastSnapshot = snapshot;
-				targetState.lastAt = Date.now();
-				return snapshot;
-			} finally {
-				if (sessionRes?.sessionId) {
-					await conn.closeSessionSafe(sessionRes.sessionId);
-					removeEmptyProbeSessionFiles(config, sessionRes.sessionId);
-				}
-				// Fork: a process spawned purely for catalog probing should not stay pooled idle for 30 min.
-				if (!hadPooledConn && !conn.hasOpenWork) {
-					await processManager.evict(conn);
-				}
+				await raceCatalogProbeWithSignal(entry.settled, opts.signal);
+			} catch (error) {
+				opts.releaseLock?.();
+				throw error;
 			}
-		})().finally(() => {
-			targetState.inFlight = undefined;
-		});
-		targetState.inFlight = inFlight;
-	}
+			continue;
+		}
 
-	return raceCatalogProbeWithSignal(inFlight, opts.signal);
+		if (!entry) {
+			const targetState = state;
+			const controller = new AbortController();
+			const lockReleasers: Array<() => void> = opts.releaseLock ? [opts.releaseLock] : [];
+			let resolveSettled!: () => void;
+			const settled = new Promise<void>((resolve) => {
+				resolveSettled = resolve;
+			});
+
+			const created: InFlightCatalogProbe = {
+				promise: Promise.reject(new Error("uninitialized")),
+				settled,
+				controller,
+				waiters: 0,
+				settledDone: false,
+				lockReleasers,
+			};
+			created.promise.catch(() => {});
+
+			created.promise = (async () => {
+				const hadPooledConn = processManager.hasPooledConnection(config, undefined);
+				let conn: AcpClientConnection | undefined;
+				let sessionRes: AcpSessionNewResult | undefined;
+				try {
+					conn = await processManager.acquire(config, undefined, controller.signal);
+					sessionRes = await conn.request<AcpSessionNewResult>(
+						"session/new",
+						{
+							cwd,
+							mcpServers: [],
+						},
+						{ timeoutMs: 20_000, signal: controller.signal },
+					);
+
+					const probedEffortsByModel = await probePerModelThoughtLevels(
+						conn,
+						sessionRes,
+						controller.signal,
+					);
+					if (controller.signal.aborted) {
+						throw controller.signal.reason ?? new Error("Model discovery cancelled");
+					}
+					const { models, modelEfforts } = aggregateAcpModels(
+						sessionRes.models?.availableModels ?? [],
+						sessionRes.configOptions ?? [],
+						probedEffortsByModel,
+					);
+					const snapshot: DiscoveredCatalogSnapshot = {
+						version: 1,
+						updatedAt: Date.now(),
+						tier: sessionRes._meta?.antigravity?.tier,
+						models: models.length > 0 ? models : getSeedModels(),
+						modelEfforts,
+					};
+					writeCachedCatalog(snapshot, opts.env);
+					targetState.lastSnapshot = snapshot;
+					targetState.lastAt = Date.now();
+					return snapshot;
+				} finally {
+					if (conn && sessionRes?.sessionId) {
+						await conn.closeSessionSafe(sessionRes.sessionId);
+						removeEmptyProbeSessionFiles(config, sessionRes.sessionId);
+					}
+					// Fork: a process spawned purely for catalog probing should not stay pooled idle for 30 min.
+					if (
+						conn &&
+						!hadPooledConn &&
+						(!conn.hasOpenWork ||
+							(controller.signal.aborted && !conn.hasActiveSessionsOrPendingRpcs))
+					) {
+						await processManager.evict(conn);
+					}
+				}
+			})().finally(() => {
+				created.settledDone = true;
+				if (targetState.inFlight === created) {
+					targetState.inFlight = undefined;
+				}
+				safeReleaseAll(created.lockReleasers);
+				resolveSettled();
+			});
+			created.promise.catch(() => {});
+			targetState.inFlight = created;
+			entry = created;
+		} else if (opts.releaseLock) {
+			entry.lockReleasers.push(opts.releaseLock);
+		}
+
+		const boundEntry = entry;
+		boundEntry.waiters++;
+		let waiterActive = true;
+		const releaseWaiter = (aborted: boolean) => {
+			if (!waiterActive) return;
+			waiterActive = false;
+			boundEntry.waiters = Math.max(0, boundEntry.waiters - 1);
+			if (aborted && boundEntry.waiters === 0 && !boundEntry.settledDone) {
+				boundEntry.controller.abort(opts.signal?.reason ?? new Error("Model discovery cancelled"));
+			}
+		};
+		const onAbort = () => releaseWaiter(true);
+		opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+		try {
+			return await raceCatalogProbeWithSignal(boundEntry.promise, opts.signal);
+		} finally {
+			opts.signal?.removeEventListener("abort", onAbort);
+			releaseWaiter(Boolean(opts.signal?.aborted));
+		}
+	}
 }
 
 export interface ResolvedModelSelection {

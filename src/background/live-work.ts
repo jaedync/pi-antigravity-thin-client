@@ -131,6 +131,11 @@ export class LiveWork {
 			// Its work ended with it. The record stays, for a Pi that ends together with it.
 			this.sinceMs = now;
 			this.holdFor(seen, false, now);
+			this.keepLooking(false);
+			clearTimeout(this.lossTimer);
+			this.lossTimer = undefined;
+			this.running = [];
+			this.lost = [];
 			return;
 		}
 		const work = this.workOf(seen, now);
@@ -213,12 +218,15 @@ export class LiveWork {
 
 	private drop(): void {
 		const { records, written } = this;
-		this.written = undefined;
-		if (!records || !written) return;
+		if (!records || !written) {
+			this.written = undefined;
+			return;
+		}
 		const { piSessionId } = written.record;
 		// Another Pi on the same session can have written its own.
 		this.disk(() => {
 			if (records.read(piSessionId)?.value.pid === process.pid) records.remove(piSessionId);
+			this.written = undefined;
 		});
 	}
 
@@ -227,7 +235,6 @@ export class LiveWork {
 		try {
 			action();
 		} catch (error) {
-			this.written = undefined;
 			if (this.failed) return;
 			this.failed = true;
 			this.onError(`Antigravity's running tasks could not be noted for a restart: ${error instanceof Error ? error.message : String(error)}`);

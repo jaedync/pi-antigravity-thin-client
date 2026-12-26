@@ -99,7 +99,7 @@ export class ToolActivationController {
 		const hasAnyMirror = current.some((t) => mirrorSet.has(t));
 		const nonMirrorCurrent = current.filter((t) => !mirrorSet.has(t));
 
-		if (!this.savedUserActiveTools && nonMirrorCurrent.length > 0) {
+		if (!this.savedUserActiveTools && (!hasAnyMirror || nonMirrorCurrent.length > 0)) {
 			this.savedUserActiveTools = nonMirrorCurrent;
 		} else if (this.savedUserActiveTools && hasAnyMirror && nonMirrorCurrent.length > 0) {
 			const merged = new Set(this.savedUserActiveTools);
