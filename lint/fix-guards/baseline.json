@@ -1,0 +1,87 @@
+{
+ "about": "Site counts per fix-guard rule and file. `fixguard` fails when a count goes up or a rule changes. Lower counts with `fixguard --update`.",
+ "ruleSet": {
+  "py-contextlib-suppress-broad": "deafc4ff18283258",
+  "py-elapsed-time-bound": "5d9c54670e16f861",
+  "py-except-pass": "12c6fb905d6d142e",
+  "py-non-atomic-state-write": "0f6ab0076235910e",
+  "py-subprocess-timeout-kills-child-only": "76823fb293f9ccd2",
+  "py-test-fixed-sleep": "751ed56041073d8d",
+  "rs-test-fixed-sleep": "d3a79f927dae51d3",
+  "ts-elapsed-time-bound": "6d43b5faf3eb1a2e",
+  "ts-exec-timeout-kills-child-only": "bc376442ebbeabb4",
+  "ts-non-atomic-state-write": "92fca78e62d0da13",
+  "ts-promise-catch-noop": "e24f872de02fb4b8",
+  "ts-swallowed-catch": "96b13d315a667e95",
+  "ts-test-fixed-sleep": "8c2a1839258dff7a"
+ },
+ "rules": {
+  "py-contextlib-suppress-broad": {},
+  "py-elapsed-time-bound": {},
+  "py-except-pass": {},
+  "py-non-atomic-state-write": {},
+  "py-subprocess-timeout-kills-child-only": {},
+  "py-test-fixed-sleep": {},
+  "rs-test-fixed-sleep": {},
+  "ts-elapsed-time-bound": {},
+  "ts-exec-timeout-kills-child-only": {
+   "scripts/e2e/resume.mjs": 1,
+   "src/acp/binary-resolver.ts": 1,
+   "src/acp/process-manager.ts": 1
+  },
+  "ts-non-atomic-state-write": {
+   "scripts/e2e/mock-agy.mjs": 3,
+   "scripts/e2e/resume.mjs": 1,
+   "scripts/screenshots/capture.mjs": 3,
+   "scripts/screenshots/mock-agy.mjs": 3,
+   "src/acp/process-manager.ts": 1,
+   "src/config.ts": 1,
+   "src/session/customization-mounter.ts": 1
+  },
+  "ts-promise-catch-noop": {
+   "scripts/e2e/resume.mjs": 1,
+   "src/acp/process-manager.ts": 5,
+   "src/catalog/model-discovery.ts": 3,
+   "src/index.ts": 1,
+   "src/mcp/http-mcp-bridge.ts": 3,
+   "src/mcp/stdio-shim.ts": 1,
+   "src/session/idle-release.ts": 1,
+   "src/session/turn-coordinator.ts": 3,
+   "src/tools/agy-mirror-tools.ts": 1,
+   "src/ui/commands.ts": 1,
+   "test/commit3-perf-wins.test.ts": 1,
+   "test/turn-coordinator-e2e.test.ts": 5,
+   "test/w5a-state-machines.test.ts": 4
+  },
+  "ts-swallowed-catch": {
+   "scripts/e2e/mock-agy.mjs": 1,
+   "src/acp/binary-resolver.ts": 1,
+   "src/acp/process-manager.ts": 15,
+   "src/background/background-controller.ts": 1,
+   "src/background/restart-wake.ts": 1,
+   "src/background/turn-wait-status.ts": 2,
+   "src/catalog/model-discovery.ts": 4,
+   "src/catalog/probe-lock.ts": 5,
+   "src/config.ts": 1,
+   "src/index.ts": 1,
+   "src/mcp/http-mcp-bridge.ts": 5,
+   "src/mcp/stdio-shim.ts": 1,
+   "src/session/agy-resume.ts": 1,
+   "src/session/agy-turn-outcome.ts": 3,
+   "src/session/checkpoint-sync.ts": 23,
+   "src/session/customization-mounter.ts": 8,
+   "src/session/idle-release.ts": 1,
+   "src/session/sqlite-read-only.ts": 3,
+   "src/session/turn-coordinator.ts": 5,
+   "src/ui/commands.ts": 1,
+   "test/catalog-and-config.test.ts": 1,
+   "test/mcp-and-prompt-bridge.test.ts": 1,
+   "test/w5a-state-machines.test.ts": 1
+  },
+  "ts-test-fixed-sleep": {
+   "test/commit3-perf-wins.test.ts": 1,
+   "test/turn-coordinator-e2e.test.ts": 6,
+   "test/turn-outcome-and-watchdog.test.ts": 2
+  }
+ }
+}

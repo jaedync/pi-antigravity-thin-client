@@ -191,7 +191,10 @@ describe("本地 Streamable HTTP MCP 服务端", () => {
 				}),
 			}).then((r) => r.json());
 
-			await new Promise((r) => setTimeout(r, 40));
+			const parkedDeadline = Date.now() + 2_000;
+			while (parkedList.length < 1 && Date.now() < parkedDeadline) {
+				await new Promise((r) => setTimeout(r, 5));
+			}
 			assert.equal(parkedList.length, 1);
 			parkedList[0].settle({
 				content: [
@@ -352,6 +355,10 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 			// 验证 LocalHttpMcpBridge 对 edit 工具字符串化 edits 参数的自动兼容归一化
 			const bridge = new LocalHttpMcpBridge(5_000);
 			const parked: ParkedToolCall[] = [];
+			let resolveParked!: () => void;
+			const parkedReady = new Promise<void>((resolve) => {
+				resolveParked = resolve;
+			});
 			const editTool: Tool = {
 				name: "edit",
 				description: "Edit file",
@@ -377,7 +384,10 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 			const token = bridge.registerSessionBinding({
 				agySessionId: "sess-edit",
 				tools: [editTool],
-				onParkedCall: (c) => parked.push(c),
+				onParkedCall: (c) => {
+					parked.push(c);
+					resolveParked();
+				},
 				onHoldTimeout: async () => {},
 			});
 			try {
@@ -403,7 +413,7 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 					}),
 				}).then((r) => r.json());
 
-				await new Promise((r) => setTimeout(r, 30));
+				await parkedReady;
 				assert.equal(parked.length, 1);
 				assert.ok(Array.isArray(parked[0].arguments.edits));
 				parked[0].settle({ content: [{ type: "text", text: "OK" }] });

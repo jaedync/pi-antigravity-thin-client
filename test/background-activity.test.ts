@@ -1989,7 +1989,8 @@ describe("BackgroundActivityController usage_update handling", () => {
 		}
 	});
 
-	it("accelerates completion via immediate and 150ms follow-up poll when usage_update arrives during live activity", async () => {
+	it("accelerates completion via immediate and 150ms follow-up poll when usage_update arrives during live activity", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-usage-fast-"));
 		const { controller, transcriptFile, ui, appended } = setupController(root, CONV);
 		try {
@@ -2016,10 +2017,10 @@ describe("BackgroundActivityController usage_update handling", () => {
 			assert.equal(ui.statuses.at(-1)?.text, "agy ⚙ on its own");
 			controller.onOutOfTurnUpdate(CONV, { sessionUpdate: "usage_update", used: 2500, size: 100000 });
 			assert.equal(appended.length, 1, "turn not flushed yet during immediate poll");
-			await sleep(40);
+			t.mock.timers.tick(40);
 			appendAutonomousTurn(transcriptFile, CONV, 4, "Finished second job.");
-			await sleep(200);
-			assert.equal(appended.length, 2, "150ms follow-up poll records delayed flush promptly");
+			t.mock.timers.tick(110);
+			assert.equal(appended.length, 2, "150ms follow-up poll records delayed flush before the 1s watcher interval");
 			assert.ok(isAutonomousEntryData(appended[1].data));
 			assert.equal(appended[1].data.text, "Finished second job.");
 			assert.equal(ui.widgets.at(-1)?.active, false, "live widget clears after follow-up poll");
@@ -2029,7 +2030,8 @@ describe("BackgroundActivityController usage_update handling", () => {
 		}
 	});
 
-	it("cancels pending usage_update follow-up poll on clearLive() and stop() without leaking timers", async () => {
+	it("cancels pending usage_update follow-up poll on clearLive() and stop() without leaking timers", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
 		const root1 = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-usage-clear-"));
 		const first = setupController(root1, CONV);
 		try {
@@ -2042,7 +2044,7 @@ describe("BackgroundActivityController usage_update handling", () => {
 			first.controller.onOutOfTurnUpdate(CONV, { sessionUpdate: "usage_update", used: 2900, size: 100000 });
 			first.controller.clearLive();
 			appendAutonomousTurn(first.transcriptFile, CONV, 2, "Flushed after clearLive");
-			await sleep(250);
+			t.mock.timers.tick(250);
 			assert.equal(first.appended.length, 0, "clearLive() must cancel the 150ms follow-up poll");
 		} finally {
 			first.controller.stop();
@@ -2062,7 +2064,7 @@ describe("BackgroundActivityController usage_update handling", () => {
 			second.controller.onOutOfTurnUpdate(CONV, { sessionUpdate: "usage_update", used: 3100, size: 100000 });
 			second.controller.stop();
 			appendAutonomousTurn(second.transcriptFile, CONV, 2, "Flushed after stop");
-			await sleep(250);
+			t.mock.timers.tick(250);
 			assert.equal(second.appended.length, 0, "stopped controller must never poll after stop()");
 		} finally {
 			second.controller.stop();

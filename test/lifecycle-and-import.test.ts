@@ -538,7 +538,7 @@ async function runOneCoordinatorTurn(
 }
 
 describe("BackgroundActivityController lifecycle & cross-session safety", () => {
-	it("stops the previous watcher on session switch without agySessionId and on non-Antigravity model", async () => {
+	it("stops the previous watcher on session switch without agySessionId and on non-Antigravity model", async (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bg-switch-"));
 		const geminiDir = path.join(root, ".gemini");
 		const callsLog = path.join(root, "calls.log");
@@ -556,6 +556,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			const agyId1 = coordinator.getTelemetrySnapshot("pi-session-1").agySessionId;
 			assert.ok(agyId1, "session 1 has an active agySessionId");
 
+			t.mock.timers.enable({ apis: ["setInterval"] });
 			const transcriptFile = writeRunningTaskTranscript(geminiDir, agyId1);
 			background.sync(session1.ctx);
 			assert.equal(session1.ui.widgets.at(-1)?.active, true, "widget is shown for session 1 running task");
@@ -595,7 +596,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 
 			// An autonomous turn finishing later in session 1 must never bleed into session 2.
 			appendFinishedAutonomousTurn(transcriptFile, agyId1, 4, "Finished in old session");
-			await sleep(1_200);
+			t.mock.timers.tick(1_200);
 			assert.equal(harness.appendedEntries.length, 0, "no autonomous entry appended after watcher stopped");
 		} finally {
 			background.stop();
@@ -639,7 +640,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 		}
 	});
 
-	it("holds an update of its Pi session while agy works on its own, and lets go when that ends or the session stops", async () => {
+	it("holds an update of its Pi session while agy works on its own, and lets go when that ends or the session stops", async (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bg-hold-"));
 		const geminiDir = path.join(root, ".gemini");
 		const mockAgy = writeLifecycleMockAgy(root, geminiDir, path.join(root, "calls.log"));
@@ -665,6 +666,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			await runOneCoordinatorTurn(coordinator, broker, "pi-hold-1", "start");
 			const agyId = coordinator.getTelemetrySnapshot("pi-hold-1").agySessionId;
 			assert.ok(agyId);
+			t.mock.timers.enable({ apis: ["setInterval"] });
 			background.sync(session.ctx);
 			assert.deepEqual(holds, [], "an idle conversation holds nothing");
 
@@ -677,7 +679,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: true }], "a finite task");
 			assert.deepEqual(store.records.read("pi-hold-1")?.value.tasks, [{ taskId: "task-2", command: "sleep 60" }]);
 			appendFinishedAutonomousTurn(transcriptFile, agyId, 4, "Done");
-			await sleep(1_200);
+			t.mock.timers.tick(1_200);
 			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: false }]);
 			assert.equal(store.records.read("pi-hold-1"), undefined);
 
@@ -689,7 +691,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 					+ step(1, { source: "MODEL", type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: '"make"', WaitMsBeforeAsync: "90000" } }] }));
 			};
 			startOwnTurn(6);
-			await sleep(1_200);
+			t.mock.timers.tick(1_200);
 			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: true }], "a turn of its own");
 			background.noteTurnEnded(agyId);
 			assert.deepEqual(holds.splice(0), [{ sessionId: "pi-hold-1", held: false }], "Esc in a Pi turn ended it too");
@@ -712,7 +714,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 		}
 	});
 
-	it("record() appends entries only when the active Pi session still resolves to the same agySessionId", async () => {
+	it("record() appends entries only when the active Pi session still resolves to the same agySessionId", async (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bg-record-"));
 		const geminiDir = path.join(root, ".gemini");
 		const callsLog = path.join(root, "calls.log");
@@ -730,6 +732,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			const agyId1 = coordinator.getTelemetrySnapshot("pi-rec-1").agySessionId;
 			assert.ok(agyId1);
 
+			t.mock.timers.enable({ apis: ["setInterval"] });
 			const transcriptFile = writeRunningTaskTranscript(geminiDir, agyId1);
 			background.sync(session1.ctx);
 
@@ -738,7 +741,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			coordinator.setActiveContext(session2.ctx);
 
 			appendFinishedAutonomousTurn(transcriptFile, agyId1, 4, "Should not bleed into pi-rec-2");
-			await sleep(1_200);
+			t.mock.timers.tick(1_200);
 			assert.equal(
 				harness.appendedEntries.length,
 				0,
@@ -748,7 +751,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			// Positive control: when active context stays on pi-rec-1, a new autonomous turn IS recorded.
 			coordinator.setActiveContext(session1.ctx);
 			appendFinishedAutonomousTurn(transcriptFile, agyId1, 6, "Recorded for pi-rec-1");
-			await sleep(1_200);
+			t.mock.timers.tick(1_200);
 			assert.equal(harness.appendedEntries.length, 1);
 			assert.equal(harness.appendedEntries[0].customType, AUTONOMOUS_ENTRY_TYPE);
 			assert.ok(isAutonomousEntryData(harness.appendedEntries[0].data));
@@ -763,7 +766,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 });
 
 describe("extension lifecycle hooks (src/index.ts)", () => {
-	it("never spawns agy acp on headless session_start even when model cache is missing", async () => {
+	it("never spawns agy acp on headless session_start even when model cache is missing", async (t) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-headless-start-"));
 		const agentDir = path.join(root, "agent");
 		const geminiDir = path.join(root, ".gemini");
@@ -782,6 +785,7 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 		process.env.PI_AGY_BIN = recordingBin;
 		process.env.PI_AGY_GEMINI_DIR = geminiDir;
 
+		const acquireSpy = t.mock.method(AcpProcessManager.prototype, "acquire");
 		const harness = createExtensionHarness();
 		antigravityBridgeExtension(harness.pi);
 
@@ -793,7 +797,10 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 				mode: "print",
 			});
 			await harness.emit("session_start", {}, headless.ctx);
-			await sleep(150);
+			for (let i = 0; i < 4; i++) {
+				await new Promise((r) => setTimeout(r, 0));
+			}
+			assert.equal(acquireSpy.mock.callCount(), 0, "headless session_start must never invoke AcpProcessManager.acquire");
 			assert.equal(fs.existsSync(marker), false, "headless session_start must never spawn agy acp");
 
 			// Positive control: interactive UI session_start with missing cache does trigger background probe.
@@ -807,6 +814,7 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 			for (let i = 0; i < 30 && !fs.existsSync(marker); i++) {
 				await sleep(25);
 			}
+			assert.ok(acquireSpy.mock.callCount() >= 1, "interactive session_start must invoke AcpProcessManager.acquire");
 			assert.equal(fs.existsSync(marker), true, "interactive session_start probes stale catalog using mock agy");
 		} finally {
 			const dummy = createUiContext({ cwd: root, piSessionId: "shutdown" });

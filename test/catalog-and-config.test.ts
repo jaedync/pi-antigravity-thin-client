@@ -378,7 +378,12 @@ rl.on("line", (line) => {
 			// 4. 在 initialize 尚未完成时调用 disposeAll() 必须回收正在初始化的进程，绝不残留孤儿连接
 			const pmInitDispose = new AcpProcessManager();
 			const slowInit = pmInitDispose.acquire(cfg, undefined);
-			await new Promise((r) => setTimeout(r, 15));
+			const initDeadline = Date.now() + 2_000;
+			while (Date.now() < initDeadline) {
+				const st = readProbeState() as { initCount: number; newCount: number };
+				if (st.newCount === 0 && st.initCount === 1) break;
+				await new Promise((r) => setTimeout(r, 5));
+			}
 			await pmInitDispose.disposeAll();
 			await assert.rejects(slowInit);
 		} finally {
