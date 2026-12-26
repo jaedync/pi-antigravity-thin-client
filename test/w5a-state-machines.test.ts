@@ -449,7 +449,8 @@ rl.on("close", () => {
 		}
 	});
 
-	it("does not launch a background catalog probe when session_shutdown runs during session_start invalidatePrevious", async () => {
+	it("does not launch a background catalog probe when session_shutdown runs during session_start invalidatePrevious", async (t) => {
+		const acquireSpy = t.mock.method(AcpProcessManager.prototype, "acquire");
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-a03-shutdown-race-"));
 		const spawnLog = path.join(tmpDir, "spawns.log");
 		const origAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -554,6 +555,11 @@ rl.on("line", (line) => {
 			for (let i = 0; i < 4; i++) {
 				await new Promise((r) => setTimeout(r, 0));
 			}
+			assert.equal(
+				acquireSpy.mock.callCount(),
+				0,
+				"session_start resuming after session_shutdown must never invoke AcpProcessManager.acquire",
+			);
 			assert.equal(
 				fs.existsSync(spawnLog),
 				false,

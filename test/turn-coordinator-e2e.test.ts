@@ -1939,7 +1939,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		}
 	});
 
-	it("按下 Esc (signal.abort) 时即使后端 session/cancel 无响应也在 30ms 内瞬时结束流", async () => {
+	it("按下 Esc (signal.abort) 时即使后端 session/cancel 无响应也在 30ms 内瞬时结束流", { timeout: 2_000 }, async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-esc-"));
 		const binPath = writeMockAgyExecutable(tmpRoot);
 		const cfg: BridgeConfig = {

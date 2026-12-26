@@ -1989,7 +1989,8 @@ describe("BackgroundActivityController usage_update handling", () => {
 		}
 	});
 
-	it("accelerates completion via immediate and 150ms follow-up poll when usage_update arrives during live activity", async () => {
+	it("accelerates completion via immediate and 150ms follow-up poll when usage_update arrives during live activity", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-usage-fast-"));
 		const { controller, transcriptFile, ui, appended } = setupController(root, CONV);
 		try {
@@ -2008,7 +2009,7 @@ describe("BackgroundActivityController usage_update handling", () => {
 			assert.equal(appended[0].data.text, "Finished first job.");
 			assert.equal(ui.widgets.at(-1)?.active, false, "live widget clears immediately once card is recorded");
 
-			// Case 2: transcript flushes AFTER usage_update -> 150ms follow-up poll catches it well before 1s interval.
+			// Case 2: transcript flushes 40ms AFTER usage_update -> 150ms follow-up poll catches it well before 1s interval.
 			controller.onOutOfTurnUpdate(CONV, {
 				sessionUpdate: "agent_message_chunk",
 				content: { type: "text", text: "Finished second job." },
@@ -2016,13 +2017,10 @@ describe("BackgroundActivityController usage_update handling", () => {
 			assert.equal(ui.statuses.at(-1)?.text, "agy ⚙ on its own");
 			controller.onOutOfTurnUpdate(CONV, { sessionUpdate: "usage_update", used: 2500, size: 100000 });
 			assert.equal(appended.length, 1, "turn not flushed yet during immediate poll");
-			await new Promise((r) => setTimeout(r, 0));
+			t.mock.timers.tick(40);
 			appendAutonomousTurn(transcriptFile, CONV, 4, "Finished second job.");
-			const pollDeadline = Date.now() + 1_500;
-			while (appended.length < 2 && Date.now() < pollDeadline) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
-			assert.equal(appended.length, 2, "150ms follow-up poll records delayed flush promptly");
+			t.mock.timers.tick(110);
+			assert.equal(appended.length, 2, "150ms follow-up poll records delayed flush before the 1s watcher interval");
 			assert.ok(isAutonomousEntryData(appended[1].data));
 			assert.equal(appended[1].data.text, "Finished second job.");
 			assert.equal(ui.widgets.at(-1)?.active, false, "live widget clears after follow-up poll");

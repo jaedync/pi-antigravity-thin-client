@@ -9,15 +9,38 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALL_HINT = "uv tool install -e ~/dev/fix-guards";
 
-function findFixguardBinary(): string | undefined {
-	const localBin = path.join(os.homedir(), ".local", "bin", "fixguard");
-	if (fs.existsSync(localBin)) {
-		return localBin;
+function isExternalCi(): boolean {
+	return (
+		process.env.GITHUB_ACTIONS === "true" ||
+		process.env.GITLAB_CI === "true" ||
+		process.env.BUILDKITE === "true"
+	);
+}
+
+function realHomeDir(): string | undefined {
+	try {
+		return os.userInfo().homedir || undefined;
+	} catch {
+		return undefined;
 	}
-	const probe = spawnSync("which", ["fixguard"], { encoding: "utf8" });
-	if (probe.status === 0) {
-		const resolved = probe.stdout.trim();
-		if (resolved.length > 0) return resolved;
+}
+
+function findFixguardBinary(): string | undefined {
+	const names = process.platform === "win32" ? ["fixguard.exe", "fixguard"] : ["fixguard"];
+	const dirs: string[] = [];
+	if (process.env.PATH) {
+		dirs.push(...process.env.PATH.split(path.delimiter).filter(Boolean));
+	}
+	dirs.push(path.join(os.homedir(), ".local", "bin"));
+	const realHome = realHomeDir();
+	if (realHome) {
+		dirs.push(path.join(realHome, ".local", "bin"));
+	}
+	for (const dir of dirs) {
+		for (const name of names) {
+			const candidate = path.join(dir, name);
+			if (fs.existsSync(candidate)) return candidate;
+		}
 	}
 	return undefined;
 }
@@ -41,7 +64,7 @@ describe("fix-guards slop ratchet", () => {
 	it("passes rule tests and repository baseline with zero regressions", (t) => {
 		const bin = findFixguardBinary();
 		if (!bin) {
-			if (process.env.CI === "true") {
+			if (isExternalCi()) {
 				t.skip("fixguard binary is not installed in external CI");
 				return;
 			}
@@ -54,7 +77,7 @@ describe("fix-guards slop ratchet", () => {
 	it("bites with exit 1 on a deliberate violation and exits 0 on clean code", (t) => {
 		const bin = findFixguardBinary();
 		if (!bin) {
-			if (process.env.CI === "true") {
+			if (isExternalCi()) {
 				t.skip("fixguard binary is not installed in external CI");
 				return;
 			}
@@ -85,7 +108,7 @@ describe("fix-guards slop ratchet", () => {
 			fs.writeFileSync(sampleFile, badSource, "utf8");
 			const bite = runFixguard(bin, ["--root", tmpDir], tmpDir);
 			assert.equal(bite.status, 1, `expected exit 1 on violation, got:\n${bite.output}`);
-			assert.match(bite.output, /FAIL ts-test-fixed-sleep: test\/sample\.test\.ts/);
+			assert.match(bite.output, /FAIL ts-test-fixed-sleep: test[\\/]sample\.test\.ts/);
 
 			fs.writeFileSync(sampleFile, cleanSource, "utf8");
 			const recovered = runFixguard(bin, ["--root", tmpDir], tmpDir);
