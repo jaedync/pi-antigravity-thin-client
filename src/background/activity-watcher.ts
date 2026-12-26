@@ -65,33 +65,30 @@ class TranscriptReader {
 		return this._version;
 	}
 
+	private statSizeIfPresent(filePath: string): number | undefined {
+		try {
+			return fs.statSync(filePath).size;
+		} catch {
+			return undefined;
+		}
+	}
+
 	private selectFile(): { file: string; size: number } | undefined {
 		const fullFile = path.join(this.logsDir, "transcript_full.jsonl");
 		const shortFile = path.join(this.logsDir, "transcript.jsonl");
 		if (this.preferShort) {
-			try {
-				const shortSize = fs.statSync(shortFile).size;
-				if (shortSize > 0) {
-					return { file: shortFile, size: shortSize };
-				}
-			} catch {
-				// Short transcript does not exist yet.
+			const shortSize = this.statSizeIfPresent(shortFile);
+			if (shortSize !== undefined && shortSize > 0) {
+				return { file: shortFile, size: shortSize };
 			}
 		}
-		let fullSize: number | undefined;
-		try {
-			fullSize = fs.statSync(fullFile).size;
-		} catch {
-			// Full transcript does not exist yet.
-		}
+		const fullSize = this.statSizeIfPresent(fullFile);
 		if (fullSize !== undefined && fullSize > 0) {
 			return { file: fullFile, size: fullSize };
 		}
-		try {
-			const shortSize = fs.statSync(shortFile).size;
+		const shortSize = this.statSizeIfPresent(shortFile);
+		if (shortSize !== undefined) {
 			return { file: shortFile, size: shortSize };
-		} catch {
-			// Short transcript does not exist.
 		}
 		if (fullSize !== undefined) {
 			return { file: fullFile, size: fullSize };
@@ -215,6 +212,7 @@ function readTaskMessages(
 			}
 		} catch {
 			// A file still being written is read again on the next poll.
+			continue;
 		}
 	}
 	return added;
@@ -428,7 +426,13 @@ export class AgyActivityWatcher {
 				this.messageDirStatCache,
 			);
 		} catch {
-			// Read again on the next poll.
+			// Read again on the next poll; return the last cached snapshot.
+			return {
+				reader,
+				messages,
+				transcriptVersion: reader.version,
+				messageCount: messages.size,
+			};
 		}
 		return {
 			reader,

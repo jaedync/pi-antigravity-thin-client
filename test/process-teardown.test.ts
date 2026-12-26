@@ -35,6 +35,16 @@ async function waitForCondition(check: () => boolean, timeoutMs = 4_000): Promis
 	return check();
 }
 
+function killIgnoringEsrch(pid: number): void {
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+			throw error;
+		}
+	}
+}
+
 function writeMockAgy(dir: string, filename: string, body: string): string {
 	const binPath = path.join(dir, filename);
 	fs.writeFileSync(binPath, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
@@ -107,11 +117,7 @@ rl.on("close", () => {
 			if (fs.existsSync(workerPidFile)) {
 				const pid = Number(fs.readFileSync(workerPidFile, "utf8").trim());
 				if (pid > 0) {
-					try {
-						process.kill(pid, "SIGKILL");
-					} catch {
-						// already dead
-					}
+					killIgnoringEsrch(pid);
 				}
 			}
 			fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -185,11 +191,7 @@ process.exit(0);
 			if (fs.existsSync(workerPidFile)) {
 				const pid = Number(fs.readFileSync(workerPidFile, "utf8").trim());
 				if (pid > 0) {
-					try {
-						process.kill(pid, "SIGKILL");
-					} catch {
-						// already dead
-					}
+					killIgnoringEsrch(pid);
 				}
 			}
 			fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -198,13 +200,23 @@ process.exit(0);
 
 	it("evicts a wedged connection when session/close times out and skips redundant stdin grace wait", async () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-close-timeout-"));
+		const eventLog = path.join(tmpDir, "events.log");
 		try {
 			const binPath = writeMockAgy(
 				tmpDir,
 				"mock-agy-wedged-close.mjs",
 				`
+import * as fs from "node:fs";
 import * as readline from "node:readline";
+const eventLog = ${JSON.stringify(eventLog)};
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+process.stdin.on("end", () => {
+  fs.appendFileSync(eventLog, "stdin-end\\n");
+});
+process.on("SIGTERM", () => {
+  fs.appendFileSync(eventLog, "SIGTERM\\n");
+  process.exit(0);
+});
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
@@ -226,7 +238,6 @@ setInterval(() => {}, 60_000);
 			const conn = await pm.acquire(config);
 			conn.trackSession("sess-1");
 
-			const startedAt = Date.now();
 			const closed = await conn.closeSessionSafe("sess-1");
 			assert.equal(closed, false, "timed-out session/close should return false");
 
@@ -236,8 +247,19 @@ setInterval(() => {}, 60_000);
 				true,
 				"wedged connection should be evicted from pool after session/close timeout",
 			);
-			const elapsedMs = Date.now() - startedAt;
-			assert.ok(elapsedMs < 1_400, `eviction should skip 1.5s stdin grace wait (took ${elapsedMs}ms)`);
+			if (process.platform !== "win32") {
+				assert.equal(
+					await waitForCondition(() => fs.existsSync(eventLog), 1_000),
+					true,
+					"wedged process should record force-kill signal",
+				);
+				const events = fs.readFileSync(eventLog, "utf8").trim().split("\n");
+				assert.equal(
+					events[0],
+					"SIGTERM",
+					`eviction should force-kill directly without stdin grace wait (events: ${events.join(",")})`,
+				);
+			}
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
@@ -344,16 +366,19 @@ rl.on("line", (line) => {
 
 	it("does not let a pre-disposeAll() waiter abort a new acquire() in the next epoch (H1 regression)", async () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-epoch-waiters-"));
+		const initMarker = path.join(tmpDir, "init-started");
 		try {
 			const binPath = writeMockAgy(
 				tmpDir,
 				"mock-agy-epoch.mjs",
 				`
+import * as fs from "node:fs";
 import * as readline from "node:readline";
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
+    fs.writeFileSync(${JSON.stringify(initMarker)}, "1", "utf8");
     setTimeout(() => {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
     }, 80);
@@ -368,7 +393,11 @@ rl.on("line", (line) => {
 			};
 			const pm = new AcpProcessManager();
 			const firstAcquire = pm.acquire(config);
-			await new Promise((r) => setTimeout(r, 15));
+			assert.equal(
+				await waitForCondition(() => fs.existsSync(initMarker), 2_000),
+				true,
+				"first acquire should reach initialize before disposeAll",
+			);
 			const disposePromise = pm.disposeAll();
 			const secondAcquire = pm.acquire(config);
 

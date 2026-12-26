@@ -228,7 +228,9 @@ function writeErrorStep(sessionId, idx, payloadText) {
   const db = new DatabaseSync(path.join(convDir, sessionId + ".db"));
   // The coordinator reads this file while the turn runs. Without a busy timeout a write that
   // meets such a read fails at once with "database is locked" and ends this stand-in.
+  // Disable fsync in the temp test fixture so disk I/O contention cannot beat the short watchdog timer.
   db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA synchronous = OFF");
   db.exec(\`
     CREATE TABLE IF NOT EXISTS steps (
       idx integer PRIMARY KEY,
@@ -481,6 +483,12 @@ rl.on("line", async (line) => {
     if (text === "SILENT_STALL_WITH_SQLITE_ERROR") {
       if (sess) sess.inFlightPromptId = msg.id;
       writeErrorStep(sessionId, 5, "Error 403, Message: SUBSCRIPTION_REQUIRED, Status: PERMISSION_DENIED");
+      // Emit a thought chunk after SQLite write finishes so the short watchdog timer cannot beat DB creation on a busy host.
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "" } } },
+      });
       return;
     }
 
@@ -1418,8 +1426,15 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			interactiveContext(tmpRoot, { sessionManager: { getSessionId: () => "pi-oot-usage" } }),
 		);
 		const forwarded: Array<{ sessionId: string; update: AcpSessionUpdatePayload }> = [];
+		let resolveUsage!: () => void;
+		const usageReceived = new Promise<void>((resolve) => {
+			resolveUsage = resolve;
+		});
 		coord.setOutOfTurnListener((sessionId, update) => {
 			forwarded.push({ sessionId, update });
+			if (update.sessionUpdate === "usage_update") {
+				resolveUsage();
+			}
 		});
 		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 			name: t.name,
@@ -1436,7 +1451,7 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 				.result();
 			assert.equal(r1.stopReason, "stop", r1.errorMessage);
 
-			await new Promise((resolve) => setTimeout(resolve, 80));
+			await usageReceived;
 			const usageEvent = forwarded.find((entry) => entry.update.sessionUpdate === "usage_update");
 			assert.ok(usageEvent, "expected out-of-turn usage_update to reach outOfTurnListener");
 			assert.equal(usageEvent.sessionId, r1.responseId);
@@ -1495,13 +1510,20 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.equal(rStall.stopReason, "error");
 			assert.match(rStall.errorMessage ?? "", /inactivity/i);
 			assert.equal(isRetryableAssistantError(rStall), false);
-			await new Promise((resolve) => setTimeout(resolve, 30));
+			const cancelDeadline = Date.now() + 2_000;
+			while (
+				!readRecordedCalls(logPath).some((c) => c.method === "session/cancel") &&
+				Date.now() < cancelDeadline
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
 			assert.ok(
 				readRecordedCalls(logPath).some((c) => c.method === "session/cancel"),
 				"watchdog must send session/cancel",
 			);
 
 			// 2. Silent stall with SQLite step_type=17 surfaces the classified SQLite error.
+			coord.setPromptInactivityTimeoutMs(250);
 			const uSqlErr: UserMessage = {
 				role: "user",
 				content: "SILENT_STALL_WITH_SQLITE_ERROR",
@@ -1512,6 +1534,7 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 					sessionId: "pi-wd-sql",
 				})
 				.result();
+			coord.setPromptInactivityTimeoutMs(90);
 			assert.equal(rSqlErr.stopReason, "error");
 			assert.match(rSqlErr.errorMessage ?? "", /\/agy login/);
 			assert.equal(isRetryableAssistantError(rSqlErr), false);
@@ -1619,7 +1642,15 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 				postStallElapsedMs >= 190,
 				`expected watchdog to pause while task ran (~150ms) and fire after resuming, got ${postStallElapsedMs}ms`,
 			);
-			await new Promise((resolve) => setTimeout(resolve, 30));
+			const postCancelDeadline = Date.now() + 2_000;
+			while (
+				!readRecordedCalls(logPath).some(
+					(c) => c.method === "session/cancel" && c.params?.sessionId === rPostStall.responseId,
+				) &&
+				Date.now() < postCancelDeadline
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
 			assert.ok(
 				readRecordedCalls(logPath).some(
 					(c) => c.method === "session/cancel" && c.params?.sessionId === rPostStall.responseId,

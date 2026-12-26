@@ -216,6 +216,7 @@ describe("W5A A-02: AcpProcessManager pool and singleflight races", () => {
 	it("lets Caller B spawn a fresh connection when Caller A aborts and the cancelled initializer is disposing", async () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-a02-last-waiter-"));
 		const counterFile = path.join(tmpDir, "spawn-count.txt");
+		const disposeStartedFile = path.join(tmpDir, "dispose-started.txt");
 		try {
 			const binPath = writeMockAgy(
 				tmpDir,
@@ -224,6 +225,7 @@ describe("W5A A-02: AcpProcessManager pool and singleflight races", () => {
 import * as fs from "node:fs";
 import * as readline from "node:readline";
 const counterFile = ${JSON.stringify(counterFile)};
+const disposeStartedFile = ${JSON.stringify(disposeStartedFile)};
 let spawnNum = 1;
 try {
   spawnNum = Number(fs.readFileSync(counterFile, "utf8").trim()) + 1;
@@ -243,6 +245,7 @@ rl.on("line", (line) => {
 // First spawn ignores stdin close briefly so dispose() stays in flight across awaits
 if (spawnNum === 1) {
   rl.on("close", () => {
+    fs.writeFileSync(disposeStartedFile, "disposing", "utf8");
     setTimeout(() => process.exit(0), 250);
   });
 }
@@ -258,7 +261,7 @@ if (spawnNum === 1) {
 				await assert.rejects(() => reqA);
 
 				// Wait until spawn 1's initialize has resolved and it is inside await conn.dispose()
-				await new Promise((r) => setTimeout(r, 80));
+				await waitForFileContent(disposeStartedFile, (c) => c.trim() === "disposing");
 
 				const connB = await pm.acquire(cfg);
 				assert.equal(connB.isAlive, true, "Caller B must acquire a live connection instead of getting pool-closed error");
@@ -547,8 +550,10 @@ rl.on("line", (line) => {
 			const shutdown = emit("session_shutdown", { reason: "quit" }, makeCtx("pi-s2", true));
 			await Promise.all([start2, shutdown]);
 
-			// Allow any rogue detached probe a brief chance to spawn
-			await new Promise((r) => setTimeout(r, 80));
+			// Allow any rogue detached probe a chance to spawn across macrotask turns
+			for (let i = 0; i < 4; i++) {
+				await new Promise((r) => setTimeout(r, 0));
+			}
 			assert.equal(
 				fs.existsSync(spawnLog),
 				false,
@@ -1490,7 +1495,16 @@ rl.on("line", (line) => {
 				}),
 			});
 			// Let the HTTP request reach waitForAnnouncementPairing, then unregister tokenUnbound
-			await new Promise((r) => setTimeout(r, 30));
+			const waiterDeadline = Date.now() + 2_000;
+			const announcementWaiters = Reflect.get(bridge3, "announcementWaiters");
+			while (
+				announcementWaiters instanceof Set &&
+				announcementWaiters.size === 0 &&
+				Date.now() < waiterDeadline
+			) {
+				await new Promise((r) => setTimeout(r, 5));
+			}
+			assert.ok(announcementWaiters instanceof Set && announcementWaiters.size >= 1);
 			bridge3.unregisterSessionBinding(tokenUnbound);
 
 			const resp = await reqPromise;
