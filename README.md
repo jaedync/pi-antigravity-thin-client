@@ -111,6 +111,17 @@ The `invoke_subagent` tool card names the subagent's role, model with reasoning 
 
 ![The subagents' reports wake Antigravity up; each turn gets its own card](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/subagents-done.png)
 
+### Read-only Pi subagents
+
+A Pi extension that makes read-only subagents takes Pi's own edit tools and shell away from them. Antigravity has its own, so for an `antigravity/…` model that is not enough. [pi-extras](https://github.com/jaedync/pi-extras) (0.56.2 or newer) therefore runs the whole `agy` process of such a subagent in a sandbox (Linux with `bwrap` 0.11 or newer). For it, this package:
+
+- starts a separate `agy` process for each read-only session, and never uses that process for another session,
+- names the folders that `agy` needs. The conversations (`conversations`, `brain` and `annotations` in Antigravity's folder) stay on the disk. Every other change that `agy` makes in its own folder, such as settings, logs and a renewed sign-in, ends with the process,
+- leaves Antigravity's MCP servers off, because they can change things outside the sandbox,
+- ends the process with the subagent. The next message to that subagent continues its conversation in a new process, as long as Pi was not restarted.
+
+When the sandbox can't run, `agy` does not start for that session. Other extensions can use the same interface: `src/acp/confinement.ts` describes it.
+
 ### Messages typed while Antigravity works
 
 Enter queues a steering message in Pi and sends it directly to the running Antigravity turn via ACP (`session/prompt` without `session/cancel`), so Antigravity picks it up right away without stopping running background tasks or subagents. When you type it while Antigravity runs a command or another tool, it goes to Antigravity at once, not when the tool ends: Antigravity reads it at its next step while the command keeps running, and Pi does not send it a second time. Messages that start with `/` or `!` wait for the tool, because Pi expands or runs them first. Option+Enter / Alt+Enter queues a follow-up message for after the turn finishes, and Esc still cancels.

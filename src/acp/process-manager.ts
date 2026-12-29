@@ -12,6 +12,7 @@ import {
 	type ResolvedBinary,
 	resolveAgyBinary,
 } from "./binary-resolver.ts";
+import { type Confinement, confineSpawn } from "./confinement.ts";
 import {
 	type AcpElicitationCreateParams,
 	type AcpElicitationCreateResult,
@@ -138,6 +139,8 @@ export interface AcpProcessProfile {
 	geminiDir: string;
 	/** 应用数据目录名 */
 	appDataDirName: string;
+	/** Fork: what keeps the one session of this process read-only (confinement.ts). */
+	confinement?: Confinement;
 }
 
 export interface AcpServerHandlers {
@@ -578,9 +581,10 @@ export class AcpClientConnection {
 		}
 
 		const spawnSpec = buildAgySpawnSpec(binary, args, env);
+		const confined = confineSpawn(spawnSpec, buildAgyChildEnv(env), profile, binary.binPath);
 
-		this.proc = spawn(spawnSpec.command, spawnSpec.args, {
-			env: buildAgyChildEnv(env),
+		this.proc = spawn(confined.command, confined.args, {
+			env: confined.env,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
 			detached: process.platform !== "win32",
@@ -1220,6 +1224,7 @@ function buildProfileKey(profile: AcpProcessProfile): string {
 		profile.sandbox,
 		profile.geminiDir,
 		profile.appDataDirName,
+		profile.confinement?.id ?? "",
 	]);
 }
 
@@ -1511,6 +1516,12 @@ export class AcpProcessManager {
 	async evict(target: AcpClientConnection): Promise<void> {
 		this.removeFromPool(target);
 		await this.disposeTracked(target);
+	}
+
+	/** Fork: ends the processes that the confinement `id` started, also one that still initializes. */
+	async evictConfined(id: string): Promise<void> {
+		const confined = [...this.slots.values()].filter(({ conn }) => conn.profile.confinement?.id === id);
+		await Promise.allSettled(confined.map(({ conn }) => this.evict(conn)));
 	}
 
 	/**
