@@ -1,13 +1,16 @@
 /**
- * Fork: lets another extension keep the agy process of one Pi session read-only.
+ * Fork: lets another extension keep the agy process of one Pi session, a subagent's, in the
+ * session's own folder and in a sandbox.
  *
- * agy runs its own shell and edit tools, so the tools that Pi takes away from a read-only
- * subagent do not hold it back. Only the operating system can. The extension that makes such
- * a session (pi-extras) knows what the session may see; this package knows what agy needs.
- * They meet in a registry on `globalThis`, so neither package imports the other:
+ * The requests of a subagent come to the copy of this extension that main loaded, which knows
+ * only main's folder. And agy runs its own shell and edit tools, so the tools that Pi takes away
+ * from a subagent do not hold it back. Only the operating system can. The extension that makes
+ * the session (pi-extras) knows where it works and what it may change; this package knows what
+ * agy needs. They meet in a registry on `globalThis`, so neither package imports the other:
  *
  * - `clients`: each running copy of this extension. Nobody there means that this package is
- *   missing, or too old to confine agy, and the other side must then refuse the session.
+ *   missing, or too old to confine agy, and the other side must then refuse a session that
+ *   depends on it.
  * - `sessions`: the confinement of a Pi session, by its session id. This package looks it up
  *   before each use of an agy process, and `wrap` gives the command that agy runs under.
  *
@@ -37,7 +40,12 @@ export interface Confinement {
 	readonly id: string;
 	/** The folder that the session works in. */
 	readonly cwd: string;
-	/** The command to put before agy's, and its environment; an error means that agy must not start. */
+	/** The session must not change the user's files, so agy never starts for it without a command around it. */
+	readonly readOnly: boolean;
+	/**
+	 * The command to put before agy's, and its environment. An empty command starts agy as it is, for a session
+	 * that may write. An error means that agy must not start.
+	 */
 	wrap(needs: AgyNeeds, env: NodeJS.ProcessEnv): { readonly prefix: readonly string[]; readonly env: NodeJS.ProcessEnv };
 }
 
@@ -71,12 +79,12 @@ export function sessionConfinement(piSessionId: string): Confinement | undefined
 }
 
 /**
- * The part of the process profile that a confined session changes. agy's MCP servers stay off:
- * they can change things outside the sandbox, and a sign-in that one of them renews would be
- * lost with the process.
+ * The part of the process profile that a confined session changes. agy's MCP servers stay off in a
+ * read-only one: they can change things outside the sandbox, and a sign-in that one of them renews
+ * would be lost with the process.
  */
 export function confinedProfile(confinement: Confinement | undefined): Partial<AcpProcessProfile> {
-	return confinement ? { confinement, inheritMcp: false } : {};
+	return confinement ? { confinement, ...(confinement.readOnly ? { inheritMcp: false } : {}) } : {};
 }
 
 const realOrSame = (file: string): string => (fs.existsSync(file) ? fs.realpathSync(file) : file);
@@ -115,8 +123,9 @@ export function confineSpawn(
 ): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
 	if (!profile.confinement) return { command: spec.command, args: [...spec.args], env };
 	const wrapped = profile.confinement.wrap(agyNeeds(profile, binPath, env), env);
-	const [command, ...args] = wrapped.prefix;
-	// An empty prefix would start agy with nothing around it.
-	if (!command) throw new Error("The confinement of this session gave no command to run agy under.");
-	return { command, args: [...args, spec.command, ...spec.args], env: wrapped.env };
+	if (profile.confinement.readOnly && wrapped.prefix.length === 0) {
+		throw new Error("The confinement of this read-only session gave no command to run agy under.");
+	}
+	const [command, ...args] = [...wrapped.prefix, spec.command, ...spec.args];
+	return { command, args, env: wrapped.env };
 }

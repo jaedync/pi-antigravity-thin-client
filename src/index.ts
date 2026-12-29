@@ -119,7 +119,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	const mirrorBroker = new AgyTurnMirrorBroker();
 	const coordinator = new TurnCoordinator(pi, processManager, mirrorBroker, currentConfig);
 	const toolActivation = new ToolActivationController(pi);
-	// Fork: other extensions can keep the agy process of a session read-only (see confinement.ts).
+	// Fork: other extensions can confine the agy process of a session (see confinement.ts).
 	const leaveConfinement = joinConfinement((id) => coordinator.releaseConfinement(id));
 	// Fork: stop agy processes of quiet sessions (stale MCP sign-ins, see idle-release.ts).
 	// Demand-driven: the 60s sweep timer only runs while at least one agy process is live.

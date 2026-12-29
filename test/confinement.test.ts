@@ -1,6 +1,6 @@
 /**
- * Read-only sessions (src/acp/confinement.ts): another extension confines the agy
- * process of one Pi session. The mock agy tells which confinement started it
+ * Subagent sessions (src/acp/confinement.ts): another extension gives the agy process
+ * of one Pi session its folder, and its sandbox when it has one. The mock agy tells which confinement started it
  * (the variable CONFINED, set by the command that the test puts before it).
  */
 import * as assert from "node:assert/strict";
@@ -77,7 +77,7 @@ rl.on("line", (line) => {
     cwds.set(params.sessionId, params.cwd);
     send({ id, result: { sessionId: params.sessionId, models: { availableModels: [] }, configOptions: [] } });
   } else if (method === "session/prompt") {
-    const text = JSON.stringify({ confined: process.env.CONFINED ?? "", pid: process.pid, agySession: params.sessionId, cwd: cwds.get(params.sessionId), args: process.argv.slice(2), token: process.env.SOME_TOKEN ?? "" });
+    const text = JSON.stringify({ confined: process.env.CONFINED ?? "", pid: process.pid, agySession: params.sessionId, cwd: cwds.get(params.sessionId), startedIn: process.cwd(), args: process.argv.slice(2), token: process.env.SOME_TOKEN ?? "" });
     send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
     send({ id, result: { stopReason: "end_turn" } });
   } else send({ id, result: {} });
@@ -89,7 +89,9 @@ interface Served {
 	confined: string;
 	pid: number;
 	agySession: string;
+	/** The folder of the session, then that of the process. */
 	cwd: string;
+	startedIn: string;
 	args: string[];
 	token: string;
 }
@@ -105,9 +107,9 @@ function isPidAlive(pid: number): boolean {
 
 let made = 0;
 /** What pi-extras registers for a session, without a sandbox: the variable shows that it was used. */
-function confinementOf(cwd: string, wrap?: Confinement["wrap"]): Confinement {
+function confinementOf(cwd: string, wrap?: Confinement["wrap"], readOnly = true): Confinement {
 	const id = `confinement-${++made}`;
-	return { id, cwd, wrap: wrap ?? ((_needs, env) => ({ prefix: ["/usr/bin/env", `CONFINED=${id}`], env })) };
+	return { id, cwd, readOnly, wrap: wrap ?? ((_needs, env) => ({ prefix: ["/usr/bin/env", `CONFINED=${id}`], env })) };
 }
 
 async function withCoordinator(
@@ -118,6 +120,8 @@ async function withCoordinator(
 		config: BridgeConfig;
 		prompt(sessionId: string, text?: string): Promise<Served>;
 		forget(sessionId: string): void;
+		/** What went into main's Pi session, and how often its branch was read. */
+		main: { entries: unknown[]; reads: number };
 	}) => Promise<void>,
 ): Promise<void> {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-confined-")));
@@ -126,12 +130,20 @@ async function withCoordinator(
 	const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, agyBin, geminiDir: path.join(dir, ".gemini") };
 	const processes = new AcpProcessManager();
 	const broker = new AgyTurnMirrorBroker();
-	const pi = { appendEntry() {}, getSessionName: () => undefined, setSessionName() {} } as unknown as ExtensionAPI;
+	const main = { entries: [] as unknown[], reads: 0 };
+	const pi = { appendEntry: (...entry: unknown[]) => void main.entries.push(entry), getSessionName: () => undefined, setSessionName() {} } as unknown as ExtensionAPI;
 	const coordinator = new TurnCoordinator(pi, processes, broker, config);
 	coordinator.setActiveContext({
 		hasUI: false,
 		cwd: dir,
 		isProjectTrusted: () => true,
+		sessionManager: {
+			getSessionId: () => "main",
+			getBranch: () => {
+				main.reads++;
+				return [];
+			},
+		},
 		ui: { setStatus() {}, notify() {} },
 	} as unknown as ExtensionContext);
 	const tools = createAgyMirrorToolDefinitions(broker).map(({ name, description, parameters }) => ({ name, description, parameters }));
@@ -158,6 +170,7 @@ async function withCoordinator(
 				return JSON.parse(reply.text) as Served;
 			},
 			forget: (sessionId) => void histories.delete(sessionId),
+			main,
 		});
 	} finally {
 		await coordinator.dispose();
@@ -195,6 +208,37 @@ describe("sessions that another extension confines", posix, () => {
 				/^inheritMcp: false$/m,
 			);
 			assert.ok(!main.args.includes("--agent"), "main keeps its MCP servers");
+		});
+	});
+
+	it("runs a session that may write in its own folder and process, with agy's MCP servers", async () => {
+		await withCoordinator(async ({ dir, coordinator, prompt, main }) => {
+			const work = path.join(dir, "worktree");
+			fs.mkdirSync(work);
+			const { sessions } = confinementRegistry();
+			const writer = confinementOf(work, (_needs, env) => ({ prefix: [], env }), false);
+			sessions.set("writer", writer);
+			const [own, served] = [await prompt("main"), await prompt("writer")];
+			assert.deepEqual([own.cwd, served.cwd, served.startedIn], [dir, work, work]);
+			assert.notEqual(served.pid, own.pid);
+			assert.ok(!served.args.includes("--agent"), "its MCP servers stay on");
+
+			const { reads } = main;
+			await coordinator.releaseConfinement(writer.id);
+			sessions.set("writer", confinementOf(work, (_needs, env) => ({ prefix: [], env }), false));
+			const resumed = await prompt("writer", "Go on");
+			assert.equal(resumed.agySession, served.agySession);
+			assert.equal(resumed.cwd, work);
+			assert.deepEqual(main.entries, [], "its anchor does not go into main's session");
+			assert.equal(main.reads, reads, "main's branch does not restore it");
+		});
+	});
+
+	it("starts no process for a read-only session without a command to run agy under", async () => {
+		await withCoordinator(async ({ dir, processes, prompt }) => {
+			confinementRegistry().sessions.set("child", confinementOf(dir, (_needs, env) => ({ prefix: [], env })));
+			await assert.rejects(prompt("child"), /no command to run agy under/);
+			assert.equal(processes.hasLiveProcesses, false);
 		});
 	});
 
@@ -330,16 +374,23 @@ function randomFrom(seed: number): (below: number) => number {
 
 describe("any order of starts, prompts, confinements and ends", posix, () => {
 	for (const seed of [1, 2, 5]) {
-		it(`never lets a confined session share a process with another one (seed ${seed})`, async () => {
+		it(`never lets a subagent share a process or a folder with main or another one (seed ${seed})`, async () => {
 			await withCoordinator(async ({ dir, coordinator, prompt, forget }) => {
 				const next = randomFrom(seed);
 				const { sessions } = confinementRegistry();
 				const names = ["a", "b", "c"].map((name) => `${name}-${seed}`);
 				const usersOf = new Map<number, Set<string>>();
 				const steps: string[] = [];
+				// Each subagent has its folder; the first two write, each in a worktree of its own.
+				const folderOf = (name: string) => path.join(dir, name);
+				for (const name of names) fs.mkdirSync(folderOf(name));
+				const confine = (name: string) => sessions.set(name, confinementOf(folderOf(name), undefined, name === names[2]));
+				for (const name of names.slice(0, 2)) confine(name);
 				const check = (name: string, served: Served) => {
 					const now = sessions.get(name)?.id ?? "";
 					assert.equal(served.confined, now, steps.join(", "));
+					assert.equal(served.cwd, now ? folderOf(name) : dir, steps.join(", "));
+					if (now) assert.equal(served.startedIn, folderOf(name), steps.join(", "));
 					const users = usersOf.get(served.pid) ?? new Set();
 					usersOf.set(served.pid, users.add(`${name}/${now}`));
 					if (now) assert.equal(users.size, 1, `a shared process: ${[...users]}; ${steps.join(", ")}`);
@@ -350,14 +401,15 @@ describe("any order of starts, prompts, confinements and ends", posix, () => {
 					steps.push(`${action} ${name}`);
 					if (action === "prompt") check(name, await prompt(name));
 					else if (action === "together") {
-						const served = await Promise.all(names.map((each) => prompt(each)));
-						served.forEach((each, index) => check(names[index], each));
+						const all = ["main", ...names];
+						const served = await Promise.all(all.map((each) => prompt(each)));
+						served.forEach((each, index) => check(all[index], each));
 					} else if (action === "confine") {
 						// As pi-extras does when it launches a subagent again: a new confinement for the same session.
 						const { id } = sessions.get(name) ?? {};
 						if (id === undefined) forget(name);
 						else await coordinator.releaseConfinement(id);
-						sessions.set(name, confinementOf(dir));
+						confine(name);
 					} else if (action === "end") {
 						const { id } = sessions.get(name) ?? {};
 						if (id === undefined) continue;

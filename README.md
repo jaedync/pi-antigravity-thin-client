@@ -111,16 +111,21 @@ The `invoke_subagent` tool card names the subagent's role, model with reasoning 
 
 ![The subagents' reports wake Antigravity up; each turn gets its own card](https://raw.githubusercontent.com/patlux/pi-antigravity-thin-client/main/assets/screenshots/subagents-done.png)
 
-### Read-only Pi subagents
+### Pi subagents
 
-A Pi extension that makes read-only subagents takes Pi's own edit tools and shell away from them. Antigravity has its own, so for an `antigravity/…` model that is not enough. [pi-extras](https://github.com/jaedync/pi-extras) (0.56.2 or newer) therefore runs the whole `agy` process of such a subagent in a sandbox (Linux with `bwrap` 0.11 or newer). For it, this package:
+With [pi-extras](https://github.com/jaedync/pi-extras) (0.56.2 or newer), each Pi subagent on an `antigravity/…` model gets an `agy` process of its own:
 
-- starts a separate `agy` process for each read-only session, and never uses that process for another session,
-- names the folders that `agy` needs. The conversations (`conversations`, `brain` and `annotations` in Antigravity's folder) stay on the disk. Every other change that `agy` makes in its own folder, such as settings, logs and a renewed sign-in, ends with the process,
-- leaves Antigravity's MCP servers off, because they can change things outside the sandbox,
-- ends the process with the subagent. The next message to that subagent continues its conversation in a new process, as long as Pi was not restarted.
+- It works in the subagent's folder, for example its git worktree. No other session uses the process.
+- It ends with the subagent. The next message to that subagent continues its conversation in a new process, as long as Pi was not restarted. Background tasks that Antigravity still has then end too.
+- For a subagent in a git worktree, `agy` runs in the sandbox that pi-extras uses for the subagent's shell, so it can't change the checkout that the worktree came from.
 
-When the sandbox can't run, `agy` does not start for that session. Other extensions can use the same interface: `src/acp/confinement.ts` describes it.
+Antigravity has its own shell and edit tools, so to take Pi's tools away does not make a subagent read-only. For a read-only subagent, pi-extras runs the whole `agy` process in a sandbox with read-only files (Linux with `bwrap` 0.11 or newer):
+
+- The conversations (`conversations`, `brain` and `annotations` in Antigravity's folder) stay on the disk. Every other change that `agy` makes in its own folder, such as settings, logs and a renewed sign-in, ends with the process.
+- Antigravity's MCP servers are off, because they can change things outside the sandbox.
+- When the sandbox can't run, `agy` does not start.
+
+Other extensions can use the same interface: `src/acp/confinement.ts` describes it.
 
 ### Messages typed while Antigravity works
 

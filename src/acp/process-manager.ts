@@ -139,7 +139,7 @@ export interface AcpProcessProfile {
 	geminiDir: string;
 	/** 应用数据目录名 */
 	appDataDirName: string;
-	/** Fork: what keeps the one session of this process read-only (confinement.ts). */
+	/** Fork: the folder and the sandbox of the one session of this process (confinement.ts). */
 	confinement?: Confinement;
 }
 
@@ -585,6 +585,7 @@ export class AcpClientConnection {
 
 		this.proc = spawn(confined.command, confined.args, {
 			env: confined.env,
+			...(profile.confinement ? { cwd: profile.confinement.cwd } : {}),
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
 			detached: process.platform !== "win32",
