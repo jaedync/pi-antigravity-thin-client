@@ -530,6 +530,8 @@ export class TurnCoordinator {
 	private readonly mirrorBroker: AgyTurnMirrorBroker;
 	private readonly ledgers = new Map<string, ManagedSessionLedger>();
 	private readonly ledgersByAgyId = new Map<string, ManagedSessionLedger>();
+	/** Fork: the process that got the last prompt of each agy conversation, while it lives. */
+	private readonly prompted = new Map<string, AcpClientConnection>();
 	private readonly auxUpdateListeners = new Map<
 		string,
 		(update: AcpSessionUpdatePayload) => void
@@ -1282,8 +1284,10 @@ export class TurnCoordinator {
 	 */
 	private async mayHaveMessages(branch: readonly SessionEntry[]): Promise<boolean> {
 		const anchor = branch.map(anchorIn).findLast((each) => each !== undefined);
-		if (!anchor) return false;
-		return (await hasSteps(this.currentConfig, anchor.agySessionId)) ?? (anchor.dbCheckpoint?.steps !== 0 || hasMark(branch, anchor.agySessionId));
+		// An older version wrote none when the first turn failed, but the reply names agy's conversation.
+		if (!anchor) return branch.some((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.provider === ANTIGRAVITY_PROVIDER_ID && entry.message.responseId !== undefined);
+		const recorded = await hasSteps(this.currentConfig, anchor.agySessionId);
+		return recorded || anchor.dbCheckpoint?.steps !== 0 || (recorded === undefined && hasMark(branch, anchor.agySessionId));
 	}
 
 	/** Fork: Pi's `turn_end` is only for main's session. With an anchor after each turn a subagent also goes on after a kill. */
@@ -2402,7 +2406,7 @@ export class TurnCoordinator {
 			// This agy process has had the conversation all along, so it also goes on without a database.
 			const unsent = (await hasSteps(this.currentConfig, ledger.agySessionId)) === undefined
 				? trailingUserMessages(visibleMessages)
-				: await unsentMessages(visibleMessages, branch, at, (step) => readPromptsSince(this.currentConfig, ledger.agySessionId, step));
+				: await unsentMessages(visibleMessages, branch, at, (step) => readPromptsSince(this.currentConfig, ledger.agySessionId, step), this.prompted.get(ledger.agySessionId)?.isAlive);
 			if (!unsent) return undefined;
 			ledger.movedInTree = false;
 			const blocks = convertUserMessagesToPromptBlocks(unsent);
@@ -3497,6 +3501,8 @@ export class TurnCoordinator {
 		}
 
 		let boundToLedger = false;
+		let didNotOpen = false;
+		conn.openers++;
 		try {
 			mcpServers.push(
 				...(await this.buildSessionMcpServersSpec({
@@ -3584,8 +3590,11 @@ export class TurnCoordinator {
 						anchorMatch = { kind: "none" };
 					} else {
 						// Fork: when Pi was killed in the middle of a turn, the prompts are of this branch.
-						const at = branchAnchor(branchEntries);
-						const left = at?.anchor === anchor ? await unsentMessages(params.visibleMessages, branchEntries, at, (step) => readPromptsSince(this.currentConfig, anchor.agySessionId, step)) : undefined;
+						const at = branch && branchAnchor(branch);
+						const left = at?.anchor === anchor
+							? await unsentMessages(params.visibleMessages, branch!, at, (step) => readPromptsSince(this.currentConfig, anchor.agySessionId, step), this.prompted.get(anchor.agySessionId)?.isAlive)
+							// The process of a confined session has ended, and agy got no prompt after the anchor.
+							: confinement && since === "continued" ? params.visibleMessages.slice(anchor.messageCount).filter((message) => message.role === "user") : undefined;
 						if (left) {
 							unsent = left;
 						} else if (since === "prompted") {
@@ -3691,7 +3700,7 @@ export class TurnCoordinator {
 						sessionInfo = undefined;
 						// Fork: the conversation is there, so the next request can open it, but not in an agy that still tries to.
 						if (params.signal?.aborted || !this.currentConfig.enableSqliteFork) {
-							await this.processManager.retire(conn);
+							didNotOpen = true;
 							throw error;
 						}
 					}
@@ -3923,6 +3932,9 @@ export class TurnCoordinator {
 			if (!boundToLedger && mcpToken) {
 				this.httpMcpBridge.unregisterSessionBinding(mcpToken);
 			}
+			conn.openers--;
+			if (didNotOpen) await this.processManager.retire(conn);
+			else if (!boundToLedger) await this.processManager.endRetired(conn);
 		}
 	}
 
@@ -4052,6 +4064,8 @@ export class TurnCoordinator {
 		pump.turnStartStepIdx = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
 		if (this.sessionOf(ledger)) {
 			this.pi.appendEntry(AGY_PROMPT_CUSTOM_TYPE, promptMark(ledger.agySessionId, outboundPayload.prompt, pump.turnStartStepIdx, early));
+			for (const [id, conn] of this.prompted) if (!conn.isAlive) this.prompted.delete(id);
+			this.prompted.set(ledger.agySessionId, ledger.conn);
 		}
 		if (pump.initialTurnStartStepIdx < 0) {
 			pump.initialTurnStartStepIdx = pump.turnStartStepIdx;

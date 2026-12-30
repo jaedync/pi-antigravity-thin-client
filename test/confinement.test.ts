@@ -98,7 +98,7 @@ rl.on("line", (line) => {
     send({ id, result: {} });
   } else if (method === "session/prompt") {
     const asked = params.prompt.map((block) => block.text).join("|");
-    if (asked.includes("UNREAD")) return holdOn(id);
+    if (asked.includes("UNREAD") && !asked.includes("Go on")) return holdOn(id);
     const db = new DatabaseSync(path.join(conversations, params.sessionId + ".db"));
     db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(...params.prompt.map((block) => block.text)));
     db.close();
@@ -533,6 +533,22 @@ describe("sessions that another extension confines", posix, () => {
 			});
 		}
 	}
+
+	it("gives an instruction that agy did not read to it with the next message", async () => {
+		await withCoordinator(async ({ dir, prompt, ask, held, reload, recorded }) => {
+			const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
+			confine();
+			const first = await prompt("child");
+			const turn = ask("child", "UNREAD Change direction");
+			await held();
+			await reload();
+			assert.match((await turn).errorMessage ?? "", /before it read the last message/);
+			confine();
+			const next = await ask("child", "Go on");
+			assert.equal(next.responseId, first.agySession, next.errorMessage);
+			assert.deepEqual(recorded(), ["Go", "UNREAD Change direction|Go on", ""]);
+		});
+	});
 
 	it("keeps no messages of a session whose agy does not start", async () => {
 		await withCoordinator(async ({ dir, ask, forget }) => {

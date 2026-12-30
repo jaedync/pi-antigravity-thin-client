@@ -536,6 +536,8 @@ export class AcpClientConnection {
 	>();
 	private readonly pendingOrphanCloses = new Set<Promise<void>>();
 	private readonly activeSessions = new Set<string>();
+	/** Fork: sessions that open on this process now. Between two of their requests nothing else tells of them. */
+	openers = 0;
 	private readonly stderrTail: string[] = [];
 	private readonly sessionCloseTimeoutMs: number;
 	private readonly orphanedRpcTtlMs: number;
@@ -691,12 +693,12 @@ export class AcpClientConnection {
 				}
 			}
 		}
-		return this.pending.size > 0 || this.activeSessions.size > 0 || hasFreshOrphan;
+		return this.hasActiveSessionsOrPendingRpcs || hasFreshOrphan;
 	}
 
 	/** Fork: true when live sessions or active caller RPCs exist (excluding abandoned open RPCs). */
 	get hasActiveSessionsOrPendingRpcs(): boolean {
-		return this.pending.size > 0 || this.activeSessions.size > 0;
+		return this.pending.size > 0 || this.activeSessions.size > 0 || this.openers > 0;
 	}
 
 	/** Synchronous best-effort teardown invoked from Node's process exit hook. */

@@ -103,6 +103,8 @@ function pairUp(prompts: readonly AgyPrompt[], marks: readonly PlacedMark[]) {
 /**
  * The user messages of a request that agy does not have yet: of those after the last
  * reply that did not fail. When agy has all of them, Pi tries the newest prompt again.
+ * `mayStillWrite`: the agy that got the last prompt lives. Then a prompt that went out counts
+ * as arrived, because its database can be behind. Only when agy has ended is the database complete.
  * `readPrompts` gives what agy's database has from a step on, oldest first. Undefined
  * when agy got a prompt after the anchor that is not of this branch, or it cannot be read.
  */
@@ -111,6 +113,7 @@ export async function unsentMessages(
 	branch: readonly SessionEntry[],
 	at: BranchAnchor,
 	readPrompts: (fromStep: number) => Promise<readonly AgyPrompt[] | undefined>,
+	mayStillWrite = false,
 ): Promise<readonly UserMessage[] | undefined> {
 	const { marks, messages, isRecorded } = readBranch(branch, at);
 	const anchored = at.anchor.dbCheckpoint?.steps ?? Number.MAX_SAFE_INTEGER;
@@ -128,7 +131,7 @@ export async function unsentMessages(
 		const all = await readPairs(marks[0]!.afterStep + 1);
 		if (!all || all.some(({ sent, mark }) => !mark && marks.some(({ texts }) => texts === sent))) return undefined;
 	}
-	const arrived = pairs.flatMap(({ mark }) => (mark?.open ? [mark] : []));
+	const arrived = mayStillWrite ? marks.filter(({ open }) => open) : pairs.flatMap(({ mark }) => (mark?.open ? [mark] : []));
 	const steers = arrived.flatMap((mark) => (mark.early ? [messages.find(({ place, blocks }) => place > mark.place && blocks === mark.blocks.join())] : []));
 	const answered = request.findLastIndex((message) => message.role !== "user" && !isFailedReply(message));
 	const pending = request.slice(answered + 1).filter((message) => message.role === "user");

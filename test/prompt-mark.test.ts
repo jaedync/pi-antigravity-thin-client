@@ -61,13 +61,13 @@ function conversation(agySessionId = "agy") {
 			if (arrives && late) waiting.push(texts);
 			else if (arrives) agyGets(texts);
 		},
-		/** What goes out next of the request that Pi makes from its session. */
-		next: async () => {
+		/** What goes out next of the request that Pi makes from its session. `lives`: the agy that got the last prompt. */
+		next: async (lives = false) => {
 			const branch = session.getBranch();
 			const at = branchAnchor(branch);
 			assert.ok(at);
 			const request = extractVisibleMessages(convertToLlm(session.buildSessionProjection().messages));
-			return unsentMessages(request, branch, at, async (from) => agy.filter(({ step }) => step >= from));
+			return unsentMessages(request, branch, at, async (from) => agy.filter(({ step }) => step >= from), lives);
 		},
 		/** The texts of `pending` that go out next. */
 		unsent: async (...pending: (string | UserMessage)[]) => {
@@ -219,6 +219,14 @@ describe("the messages that agy does not have yet", async () => {
 		c.types("more"); c.sends(["continue", "more"]); c.reply(); c.anchor();
 		c.agyGets(["continue"]);
 		assert.equal(await c.unsent("next"), undefined);
+	});
+
+	it("are without those of a prompt that went out, while the agy that got it lives", async () => {
+		const c = conversation();
+		c.types("late"); c.sends(["late"], { late: true }); c.reply("aborted"); c.anchor();
+		c.types("next");
+		assert.deepEqual((await c.next(true))?.map(({ content }) => content), ["next"]);
+		assert.deepEqual((await c.next(false))?.map(({ content }) => content), ["late", "next"], "it ended, and never wrote it");
 	});
 
 	it("are right after any order of events", async () => {
