@@ -26,6 +26,7 @@ import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
 	enforceThinClientPolicy,
+	isFailedReply,
 	NO_NEW_PROMPT_REFUSED,
 	REPLAY_REFUSED,
 	RESUME_DIVERGED_REFUSED,
@@ -3761,7 +3762,8 @@ export class TurnCoordinator {
 				// Fork: not again what agy may have in this branch's own conversation.
 				if (mayHaveMessages) throw new ThinClientPolicyError(REPLAY_REFUSED);
 				const replayPlan = buildFreshReplayPlan({
-					visibleMessages: params.visibleMessages,
+					// A reply that failed with no word says nothing; when there is no other, this is no replay.
+					visibleMessages: params.visibleMessages.filter((message) => !isFailedReply(message) || message.content.length > 0),
 					workspaceContextBlock: params.workspaceContextBlock,
 					maxContextWindowTokens: params.modelContextWindow,
 				});

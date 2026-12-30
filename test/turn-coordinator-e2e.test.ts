@@ -4861,14 +4861,14 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			try { db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?), (?, 15, 3, NULL)").run(steps++, promptStep(...texts), steps++); } finally { db.close(); }
 		};
 		/** One prompt up to agy's reply: what went to agy and the ACP methods used. Pi's session has only the prompt. */
-		const send = async (content: string) => {
+		const send = async (content: string, arrives = true) => {
 			fs.rmSync(callsLog, { force: true });
 			session.appendMessage({ role: "user", content, timestamp: 1 });
 			const sent: unknown[] = [];
 			const reply = await running.coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: seen().filter(show), tools: running.tools }), { sessionId: id, onPayload: (payload) => { sent.push(payload); } }).result();
 			if (reply.stopReason !== "error") {
-				agySessionId ||= reply.responseId ?? "";
-				agyGets(...sent.flatMap((payload) => promptOf(payload) as { text: string }[]).map(({ text }) => text));
+				if (steps === 0) agySessionId = reply.responseId ?? "";
+				if (arrives) agyGets(...sent.flatMap((payload) => promptOf(payload) as { text: string }[]).map(({ text }) => text));
 			}
 			const methods = fs.existsSync(callsLog) ? fs.readFileSync(callsLog, "utf8").trim().split("\n").filter(Boolean).map(methodOf) : [];
 			return { reply, methods, prompts: sent.map(promptOf) };
@@ -5150,6 +5150,26 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 				if (restart) await t.restart();
 				const last = await t.ask("FOLLOWUP_MSG:last");
 				assert.deepEqual(last.prompts, [[{ type: "text", text: "FOLLOWUP_MSG:last" }]]);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("goes on after the first turns of a session failed before agy got a message", async () => {
+		for (const opened of [false, true]) {
+			const t = longSession(`first-failed-${opened}`);
+			try {
+				if (opened) await t.send("FOLLOWUP_MSG:did not get out", false);
+				else t.session.appendMessage({ role: "user", content: "FOLLOWUP_MSG:did not get out", timestamp: 1 });
+				await t.restart();
+				t.session.appendMessage({
+					role: "assistant", content: [], api: TEST_MODEL.api, provider: TEST_MODEL.provider, model: TEST_MODEL.id, stopReason: "error", errorMessage: "timeout", timestamp: 1,
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				});
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.deepEqual(next.prompts, [["did not get out", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))], next.reply.errorMessage ?? "");
+				t.goesOnLive(await t.ask("FOLLOWUP_MSG:live"), "FOLLOWUP_MSG:live");
+				await t.restart();
+				t.reattaches(await t.ask("FOLLOWUP_MSG:after the restart"), "FOLLOWUP_MSG:after the restart");
 			} finally { await t.end(); }
 		}
 	});
