@@ -58,6 +58,7 @@ const incompleteFirstDb = ${Boolean(options?.incompleteFirstDb)};
 const lazyConversationDb = ${Boolean(options?.lazyConversationDb)};
 const isModeA = !process.argv.some((arg) => arg.startsWith("pi-bridge"));
 const sessions = new Map();
+const loading = new Set();
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -203,6 +204,15 @@ rl.on("line", async (line) => {
     const resumeSid = msg.params?.sessionId || "resumed-session";
     if (fs.existsSync(path.join(mockRootDir, "resume-fails"))) {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "503 service unavailable" } });
+      return;
+    }
+    if (loading.has(resumeSid)) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Session " + resumeSid + " is already being loaded" } });
+      return;
+    }
+    if (fs.existsSync(path.join(mockRootDir, "resume-hangs"))) {
+      loading.add(resumeSid);
+      fs.rmSync(path.join(mockRootDir, "resume-hangs"));
       return;
     }
     if (seedTemplateDbOnNew && !isModeA) {
@@ -4890,6 +4900,12 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			},
 			/** Until this is called again with false. */
 			failResume: (fails: boolean) => (fails ? fs.writeFileSync(path.join(root, "resume-fails"), "") : fs.rmSync(path.join(root, "resume-fails"))),
+			/** The next session/resume gets no answer; this resolves when agy has it. */
+			hangResume: async () => {
+				const file = path.join(root, "resume-hangs");
+				fs.writeFileSync(file, "");
+				while (fs.existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 10));
+			},
 			/** Nothing went out, and Pi tries the same request again. */
 			isTriedAgain: (turn: Awaited<ReturnType<typeof send>>) => {
 				assert.equal(isRetryableAssistantError(turn.reply), true, `${turn.reply.stopReason}: ${turn.reply.errorMessage}`);
@@ -5321,6 +5337,23 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 				assert.deepEqual(next.prompts, [["go on", "and on"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
 			} finally { await t.end(); }
 		}
+	});
+
+	it("goes on in a new agy process when the old one did not finish opening the conversation", async () => {
+		const t = longSession("resume-hangs");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			await t.restart();
+			const stop = new AbortController();
+			const hangs = t.hangResume().then(() => stop.abort());
+			const { reply } = await t.send("FOLLOWUP_MSG:stopped", false, stop.signal);
+			await hangs;
+			assert.equal(reply.stopReason, "aborted");
+			t.session.appendMessage({ ...reply, content: [] });
+			const next = await t.ask("FOLLOWUP_MSG:next");
+			assert.equal(next.reply.responseId, t.agySessionId(), next.reply.errorMessage);
+			assert.deepEqual(next.prompts, [["stopped", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
+		} finally { await t.end(); }
 	});
 
 	it("opens no new conversation for messages that agy may have, when the old one is gone", async () => {

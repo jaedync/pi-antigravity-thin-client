@@ -58,7 +58,7 @@ export interface BridgeConfig {
 	idleReleaseMinutes: number;
 	/**
 	 * Fork: recycle an anchored idle agy worker process between turns once its process-group
-	 * Linux VmRSS exceeds this threshold in MiB (0 disables RSS-based recycling).
+	 * Linux memory (shared pages once), 30 minutes or more after its start, exceeds this threshold in MiB (0 disables RSS-based recycling).
 	 */
 	recycleWorkerRssMb: number;
 	/**

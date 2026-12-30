@@ -1,4 +1,6 @@
 import * as assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -166,6 +168,22 @@ describe("Commit 2: Worker RSS/age recycling, silent staleness TTL, and pending-
 		assert.ok(typeof rss === "number" && rss > 1024 * 1024, `expected >1 MiB RSS, got ${rss}`);
 	});
 
+	it("counts memory that the processes of a group share once", { skip: process.platform !== "linux" }, async () => {
+		// Two Node processes share the pages of the program itself, about 50 MB.
+		const child = spawn(process.execPath, ["-e", "require('node:child_process').spawn(process.execPath, ['-e', 'console.log(1); setInterval(() => {}, 1000)'], { stdio: 'inherit' }); setInterval(() => {}, 1000)"], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+		try {
+			await once(child.stdout, "data");
+			const group = child.pid ?? 0;
+			const pids = fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name)).filter((name) => {
+				try { return Number(fs.readFileSync(`/proc/${name}/stat`, "utf8").split(") ").at(-1)?.split(" ")[2]) === group; } catch { return false; }
+			});
+			assert.equal(pids.length, 2);
+			const resident = pids.reduce((sum, pid) => sum + 1024 * Number(/^VmRSS:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]), 0);
+			const counted = readProcessGroupRssBytes(group) ?? 0;
+			assert.ok(counted > 0 && counted < resident * 0.9, `${counted} of ${resident}`);
+		} finally { process.kill(-(child.pid ?? 0), "SIGKILL"); }
+	});
+
 	it("recycles anchored idle workers over RSS or age threshold between turns, while refusing unanchored ledgers", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-recycle-coord-"));
 		const binPath = writeRecycleMockAgy(root);
@@ -216,13 +234,18 @@ describe("Commit 2: Worker RSS/age recycling, silent staleness TTL, and pending-
 			assert.equal(belowReleased, 0);
 			assert.equal(coordinator.isAgySessionAlive(agySessionId), true);
 
-			// Over RSS threshold (900 MiB > 768 MiB) -> recycles immediately even after only 5s idle!
-			const overRssReleased = await coordinator.releaseIdleAgyProcesses({
-				idleMs: 30 * 60_000,
-				nowMs: Date.now() + 5_000,
+			// A new process would need as much as this young one: no recycling after each turn.
+			const overRss = (minutes: number) => coordinator.releaseIdleAgyProcesses({
+				idleMs: 999 * 60 * 60_000,
+				nowMs: Date.now() + minutes * 60_000,
 				hasPendingWork: () => false,
 				readProcessRssBytes: () => 900 * 1024 * 1024,
 			});
+			assert.equal(await overRss(29), 0, "a process younger than 30 minutes stays");
+			assert.equal(coordinator.isAgySessionAlive(agySessionId), true);
+
+			// Over RSS threshold (900 MiB > 768 MiB) -> recycles between turns.
+			const overRssReleased = await overRss(31);
 			assert.equal(overRssReleased, 1, "anchored worker over RSS limit must recycle between turns");
 			assert.equal(coordinator.isAgySessionAlive(agySessionId), false);
 			assert.equal(pm.hasLiveProcesses, false);

@@ -141,6 +141,7 @@ import {
 	agyHasPendingWork,
 	DEFAULT_STALE_SILENT_WORK_MS,
 	readProcessGroupRssBytes,
+	RECYCLE_RSS_MIN_AGE_MS,
 } from "./idle-release.ts";
 import {
 	buildDetachedToolResultBlocks,
@@ -506,6 +507,9 @@ function shouldRebuildForProjectionSync(
 	}
 	return false;
 }
+
+/** Fork: a long conversation on a busy machine opened in more than 20 seconds. */
+const RESUME_TIMEOUT_MS = 90_000;
 
 const anchorEntry = (data: AgySessionAnchor): CustomEntry<AgySessionAnchor> => ({
 	type: "custom",
@@ -1469,7 +1473,7 @@ export class TurnCoordinator {
 		if (recycleMaxAgeHours > 0 && nowMs - conn.startedAtMs >= recycleMaxAgeHours * 60 * 60 * 1000) {
 			return true;
 		}
-		if (recycleRssMb > 0 && conn.pid !== undefined) {
+		if (recycleRssMb > 0 && conn.pid !== undefined && nowMs - conn.startedAtMs >= RECYCLE_RSS_MIN_AGE_MS) {
 			const rssBytes = readRssBytes(conn.pid);
 			if (rssBytes !== undefined && rssBytes > recycleRssMb * 1024 * 1024) {
 				return true;
@@ -3678,7 +3682,7 @@ export class TurnCoordinator {
 								mcpServers,
 								additionalDirectories: addDirs,
 							},
-							{ timeoutMs: 20_000, signal: params.signal },
+							{ timeoutMs: RESUME_TIMEOUT_MS, signal: params.signal },
 						);
 						initialPromptBlocks = pendingPlan ? pendingPlan.finalPromptBlocks : pendingBlocks;
 						priorHistoryRestored = true;
@@ -3686,8 +3690,9 @@ export class TurnCoordinator {
 						syncedProjectedCount = anchorMatch.anchor.projectedCount ?? 0;
 					} catch (error) {
 						sessionInfo = undefined;
-						// Fork: the conversation is there, so the next request can open it.
+						// Fork: the conversation is there, so the next request can open it, but not in an agy that still tries to.
 						if (params.signal?.aborted || !this.currentConfig.enableSqliteFork) {
+							if (this.currentConfig.processPerSession) await this.processManager.evict(conn);
 							throw error;
 						}
 					}

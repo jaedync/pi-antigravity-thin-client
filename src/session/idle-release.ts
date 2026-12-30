@@ -16,6 +16,9 @@ import { type BridgeConfig, resolveAgyAppDataDir } from "../config.ts";
 /** How often the idle check runs. */
 export const IDLE_RELEASE_SWEEP_MS = 60_000;
 
+/** A process that needs too much memory soon after its start needs it for its conversation, and so does the next one. */
+export const RECYCLE_RSS_MIN_AGE_MS = 30 * 60_000;
+
 /** Default staleness TTL (2 hours) for silent running turns and silent working subagents. */
 export const DEFAULT_STALE_SILENT_WORK_MS = 2 * 60 * 60 * 1000;
 
@@ -76,32 +79,26 @@ function computeSystemDirSignature(
 	return parts.join("|");
 }
 
-function parseVmRssBytesFromProcStatus(statusText: string): number | undefined {
-	const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(statusText);
-	if (!match) return undefined;
-	const kb = Number(match[1]);
-	return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : undefined;
-}
-
-function readSingleProcessVmRssBytes(pid: number): number | undefined {
+/** Fork: agy's launcher and its worker share the pages of the program, so `VmRSS` counts about 300 MB twice. */
+function readSingleProcessRssBytes(pid: number): number | undefined {
 	try {
-		const statusText = fs.readFileSync(`/proc/${pid}/status`, "utf8");
-		return parseVmRssBytesFromProcStatus(statusText);
+		const kb = /^Pss:\s+(\d+)\s+kB$/m.exec(fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"))?.[1];
+		return kb === undefined ? undefined : Number(kb) * 1024;
 	} catch {
 		return undefined;
 	}
 }
 
 /**
- * Reads total Linux `VmRSS` in bytes for `rootPid` and any non-zombie processes in its
+ * Reads the resident memory in bytes, with shared pages counted once, for `rootPid` and any non-zombie processes in its
  * process group (`pgrp === rootPid`) or direct children (`ppid === rootPid`).
- * Returns `undefined` on non-Linux platforms or when `/proc/<rootPid>/status` is unavailable.
+ * Returns `undefined` on non-Linux platforms or when `/proc/<rootPid>/smaps_rollup` is unavailable.
  */
 export function readProcessGroupRssBytes(rootPid: number): number | undefined {
 	if (process.platform !== "linux" || !Number.isInteger(rootPid) || rootPid <= 0) {
 		return undefined;
 	}
-	const rootRss = readSingleProcessVmRssBytes(rootPid);
+	const rootRss = readSingleProcessRssBytes(rootPid);
 	if (rootRss === undefined) {
 		return undefined;
 	}
@@ -126,7 +123,7 @@ export function readProcessGroupRssBytes(rootPid: number): number | undefined {
 			const ppid = Number(fields[1]);
 			const pgrp = Number(fields[2]);
 			if (pgrp === rootPid || ppid === rootPid) {
-				const childRss = readSingleProcessVmRssBytes(pid);
+				const childRss = readSingleProcessRssBytes(pid);
 				if (childRss !== undefined) {
 					totalBytes += childRss;
 				}
