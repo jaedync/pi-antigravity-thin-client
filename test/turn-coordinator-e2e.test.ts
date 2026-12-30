@@ -63,6 +63,14 @@ const loading = new Set();
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
 }
+/** The failure of a resume and the answer to a session/new wait for each other, and get to the client in one piece. */
+const together = {};
+function sendTogether(part) {
+  Object.assign(together, part);
+  if (!together.failure || !together.opened) return;
+  process.stdout.write(JSON.stringify(together.failure) + "\\n" + JSON.stringify(together.opened) + "\\n");
+  fs.rmSync(path.join(mockRootDir, "with-next-new"));
+}
 function mcpHttpUrl(sess) {
   return sess.mcpHttp.url;
 }
@@ -164,7 +172,7 @@ rl.on("line", async (line) => {
       });
     }
 
-    send({
+    const opened = {
       jsonrpc: "2.0",
       id: msg.id,
       result: {
@@ -177,7 +185,9 @@ rl.on("line", async (line) => {
         ],
         _meta: { antigravity: { tier: { id: "ultra", name: "Google AI Ultra" } } }
       }
-    });
+    };
+    if (fs.existsSync(path.join(mockRootDir, "with-next-new"))) sendTogether({ opened });
+    else send(opened);
     return;
   }
 
@@ -203,7 +213,9 @@ rl.on("line", async (line) => {
   if (msg.method === "session/resume") {
     const resumeSid = msg.params?.sessionId || "resumed-session";
     if (fs.existsSync(path.join(mockRootDir, "resume-fails"))) {
-      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "503 service unavailable" } });
+      const failure = { jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "503 service unavailable" } };
+      if (fs.existsSync(path.join(mockRootDir, "with-next-new"))) sendTogether({ failure });
+      else send(failure);
       return;
     }
     if (loading.has(resumeSid)) {
@@ -4913,6 +4925,12 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			},
 			/** Until this is called again with false. */
 			failResume: (fails: boolean) => (fails ? fs.writeFileSync(path.join(root, "resume-fails"), "") : fs.rmSync(path.join(root, "resume-fails"))),
+			/** The next failure of a resume comes together with the answer to another session's session/new. */
+			failResumeWithNextNew: () => fs.writeFileSync(path.join(root, "with-next-new"), ""),
+			emptyDb: () => {
+				const db = new DatabaseSync(dbFile());
+				try { db.exec("DELETE FROM steps"); } finally { db.close(); }
+			},
 			/** The next session/resume gets no answer; this resolves when agy has it. */
 			hangResume: async () => {
 				const file = path.join(root, "resume-hangs");
@@ -5243,6 +5261,44 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		}
 	});
 
+	it("does not send a request again that failed or was stopped, when the agy that got it writes it only later", async () => {
+		for (const stopReason of ["error", "aborted"] as const) {
+			const t = longSession(`slow-write-${stopReason}`);
+			try {
+				await t.ask("FOLLOWUP_MSG:first");
+				t.session.appendMessage({ ...(await t.send("FOLLOWUP_MSG:late", false)).reply, stopReason });
+				await t.persist();
+				t.goesOnLive(await t.send("FOLLOWUP_MSG:next", false), "FOLLOWUP_MSG:next");
+				t.agyGets("FOLLOWUP_MSG:late");
+				t.agyGets("FOLLOWUP_MSG:next");
+				await t.restart();
+				t.reattaches(await t.ask("FOLLOWUP_MSG:last"), "FOLLOWUP_MSG:last");
+			} finally { await t.end(); }
+		}
+	});
+
+	it("opens no new conversation when agy may have the first request, and nothing or an empty database tells of it", async () => {
+		for (const what of ["no anchor", "empty"]) {
+			const t = longSession(`first-${what}`);
+			try {
+				const { reply } = await t.send("FOLLOWUP_MSG:first");
+				const failed: AssistantMessage = { ...reply, content: [], stopReason: "error", errorMessage: "503 service unavailable" };
+				if (what === "empty") {
+					t.session.appendMessage(failed);
+					await t.persist();
+					t.emptyDb();
+				} else {
+					// The version before wrote no anchor for a turn that failed while the database was locked.
+					t.session.resetLeaf();
+					t.session.appendMessage({ role: "user", content: "FOLLOWUP_MSG:first", timestamp: 1 });
+					t.session.appendMessage(failed);
+				}
+				await t.restart();
+				t.isRefused(await t.send("FOLLOWUP_MSG:next"), /refusing to replay earlier conversation/);
+			} finally { await t.end(); }
+		}
+	});
+
 	it("keeps messages that wait when it trims after a failed turn", async () => {
 		for (const retries of [false, true]) {
 			const t = longSession(`trim-failed-${retries}`);
@@ -5403,6 +5459,21 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const after = await t.askOther("FOLLOWUP_MSG:other again");
 			assert.equal(after.responseId, other.responseId, after.errorMessage);
 			t.reattaches({ ...(await t.ask("FOLLOWUP_MSG:next")), prompts: [[{ type: "text", text: "FOLLOWUP_MSG:next" }]] }, "FOLLOWUP_MSG:next");
+		} finally { await t.end(); }
+	});
+
+	it("ends no other session that opens at the same moment", async () => {
+		const t = longSession("shared-start");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			await t.restart();
+			t.failResume(true);
+			t.failResumeWithNextNew();
+			const [failed, other] = await Promise.all([t.ask("FOLLOWUP_MSG:failed"), t.askOther("FOLLOWUP_MSG:other")]);
+			t.isTriedAgain({ ...failed, methods: [] });
+			assert.equal(other.stopReason, "stop", other.errorMessage);
+			const after = await t.askOther("FOLLOWUP_MSG:other again");
+			assert.equal(after.responseId, other.responseId, after.errorMessage);
 		} finally { await t.end(); }
 	});
 

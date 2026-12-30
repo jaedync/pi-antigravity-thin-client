@@ -37,6 +37,11 @@ const hash = (value: string): string => createHash("sha256").update(value).diges
 const digests = (blocks: readonly AcpPromptBlock[]): string[] => blocks.map((block) => (block.type === "text" ? hash(block.text) : IMAGE + hash(JSON.stringify(block))));
 const digestsOf = (content: UserMessage["content"]): string => digests(convertUserMessagesToPromptBlocks([{ role: "user", content, timestamp: 0 }])).join();
 
+const textsIn = (blocks: readonly string[]): string => blocks.filter((block) => !block.startsWith(IMAGE)).join();
+/** The text of a prompt as Pi sends it, and as agy's database has it: equal for the same prompt. */
+export const sentText = (prompt: readonly AcpPromptBlock[]): string => textsIn(digests(prompt));
+export const recordedText = ({ texts }: Pick<AgyPrompt, "texts">): string => texts.map(hash).join();
+
 export const promptMark = (agySessionId: string, prompt: readonly AcpPromptBlock[], afterStep: number, early: boolean): AgyPromptMark =>
 	({ version: 1, agySessionId, blocks: digests(prompt), afterStep, ...(early ? { early } : {}) });
 
@@ -68,8 +73,7 @@ function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAn
 	const marks = branch.flatMap((entry, place) => {
 		const mark = markOf(entry, anchor.agySessionId);
 		if (!mark) return [];
-		const texts = mark.blocks.filter((block) => !block.startsWith(IMAGE)).join();
-		return [{ ...mark, texts, place, open: place > reply, isBeforeAnchor: place < sinceAt }];
+		return [{ ...mark, texts: textsIn(mark.blocks), place, open: place > reply, isBeforeAnchor: place < sinceAt }];
 	});
 	const messages = branch.flatMap((entry, place) => {
 		const content = place > reply && !leftOut.has(entry.id) ? userContentOf(entry) : undefined;
@@ -90,19 +94,21 @@ function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAn
 type PlacedMark = ReturnType<typeof readBranch>["marks"][number];
 
 /** Finds the mark of each prompt, newest first. Both have the order in which the prompts went out, but agy may not have each one. */
-function pairUp(prompts: readonly AgyPrompt[], marks: readonly PlacedMark[]): { step: number; sent: string; mark: PlacedMark | undefined }[] {
+function pairUp(prompts: readonly AgyPrompt[], marks: readonly PlacedMark[]) {
 	let left = marks.length;
 	return prompts.toReversed().map(({ step, texts }) => {
-		const sent = texts.map(hash).join();
+		const sent = recordedText({ texts });
 		const found = marks.slice(0, left).findLastIndex((mark) => mark.afterStep < step && mark.texts === sent);
 		if (found !== -1) left = found;
-		return { step, sent, mark: marks[found] };
+		return { step, sent, mark: found === -1 ? undefined : marks[found] };
 	});
 }
 
 /**
  * The user messages of a request that agy does not have yet: of those after the last
  * reply that did not fail. When agy has all of them, Pi tries the newest prompt again.
+ * `mayStillWrite`: the agy that got the last prompt lives. Then a prompt that went out counts
+ * as arrived, because its database can be behind. Only when agy has ended is the database complete.
  * `readPrompts` gives what agy's database has from a step on, oldest first. Undefined
  * when agy got a prompt after the anchor that is not of this branch, or it cannot be read.
  */
@@ -111,6 +117,7 @@ export async function unsentMessages(
 	branch: readonly SessionEntry[],
 	at: BranchAnchor,
 	readPrompts: (fromStep: number) => Promise<readonly AgyPrompt[] | undefined>,
+	mayStillWrite = false,
 ): Promise<readonly UserMessage[] | undefined> {
 	const { marks, messages, isRecorded } = readBranch(branch, at);
 	const anchored = at.anchor.dbCheckpoint?.steps ?? Number.MAX_SAFE_INTEGER;
@@ -120,16 +127,15 @@ export async function unsentMessages(
 	};
 	const pairs = await readPairs(Math.min(anchored, ...marks.flatMap(({ open, afterStep }) => (open ? [afterStep + 1] : []))));
 	if (!pairs) return undefined;
-	const sinceAnchor = pairs.filter(({ step }) => step >= anchored);
-	if (sinceAnchor.some(({ mark }) => !mark)) return undefined;
-	// Agy can write a prompt to its database only after the turn's anchor. But when an earlier prompt with the
-	// same text then has no mark left, the new one is not of this branch.
-	const late = new Set(sinceAnchor.flatMap(({ sent, mark }) => (mark?.isBeforeAnchor && mark.afterStep + 1 < anchored ? [sent] : [])));
-	if (late.size > 0) {
-		const all = await readPairs(Math.min(...marks.flatMap(({ texts, afterStep }) => (late.has(texts) ? [afterStep + 1] : []))));
-		if (!all || all.some(({ sent, mark }) => !mark && late.has(sent))) return undefined;
+	const sinceAnchor = pairs.flatMap(({ step, mark }) => (step >= anchored ? [mark] : []));
+	if (sinceAnchor.includes(undefined)) return undefined;
+	// Agy can write a prompt to its database only after the turn's anchor. But when another prompt of this
+	// branch then has no mark left, the new one took the mark of a prompt that never arrived.
+	if (sinceAnchor.some((mark) => mark?.isBeforeAnchor && mark.afterStep + 1 < anchored)) {
+		const all = await readPairs(marks[0]!.afterStep + 1);
+		if (!all || all.some(({ sent, mark }) => !mark && marks.some(({ texts }) => texts === sent))) return undefined;
 	}
-	const arrived = pairs.flatMap(({ mark }) => (mark?.open ? [mark] : []));
+	const arrived = mayStillWrite ? marks.filter(({ open }) => open) : pairs.flatMap(({ mark }) => (mark?.open ? [mark] : []));
 	const steers = arrived.flatMap((mark) => (mark.early ? [messages.find(({ place, blocks }) => place > mark.place && blocks === mark.blocks.join())] : []));
 	const answered = request.findLastIndex((message) => message.role !== "user" && !isFailedReply(message));
 	const pending = request.slice(answered + 1).filter((message) => message.role === "user");

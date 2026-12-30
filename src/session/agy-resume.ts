@@ -64,11 +64,11 @@ export async function hasSteps(config: BridgeConfig, agySessionId: string): Prom
 	return readSteps(config, agySessionId, (db) => db.prepare("SELECT 1 FROM steps LIMIT 1").get() !== undefined, DATABASE_LOCKED);
 }
 
-/** The prompts that agy got from step `fromStep` on, oldest first. Throws while its database is locked. */
-export async function readPromptsSince(config: BridgeConfig, agySessionId: string, fromStep: number): Promise<AgyPrompt[] | undefined> {
+/** The prompts that agy got from step `fromStep` on, oldest first. While its database is locked: throws, or undefined with `mayBeLocked`. */
+export async function readPromptsSince(config: BridgeConfig, agySessionId: string, fromStep: number, mayBeLocked = false): Promise<AgyPrompt[] | undefined> {
 	return readSteps(config, agySessionId, (db) =>
 		db.prepare("SELECT idx, step_payload AS payload FROM steps WHERE idx >= ? AND step_type = ? ORDER BY idx").all(fromStep, USER_INPUT_STEP_TYPE)
-			.map(({ idx, payload }) => ({ step: Number(idx), texts: textsOfPrompt(payload instanceof Uint8Array ? payload : null) })), DATABASE_LOCKED);
+			.map(({ idx, payload }) => ({ step: Number(idx), texts: textsOfPrompt(payload instanceof Uint8Array ? payload : null) })), mayBeLocked ? undefined : DATABASE_LOCKED);
 }
 
 export async function countUserInputStepsSince(

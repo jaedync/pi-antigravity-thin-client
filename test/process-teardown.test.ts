@@ -307,6 +307,17 @@ rl.on("line", (line) => {
 				await pm.disposeAll();
 			}
 
+			const shared = await pm.acquire(config);
+			const others = assert.rejects(shared.request("session/new", {}, { timeoutMs: 100 }));
+			await pm.retire(shared);
+			assert.equal(shared.isAlive, true, "another session still opens on it");
+			assert.equal(pm.hasPooledConnection(config), false, "no new session gets it");
+			assert.equal(pm.hasLiveProcesses, true, "the idle check must go on");
+			await others;
+			assert.equal(await waitForCondition(() => !shared.hasOpenWork, 1_000), true);
+			assert.equal(await pm.releaseIdle(() => false, 0, Date.now() + 1_000), 1);
+			assert.deepEqual([shared.isAlive, pm.hasLiveProcesses], [false, false]);
+
 			// Verify dead connection auto-prunes from pool when child dies abruptly
 			const conn2 = await pm.acquire(config);
 			assert.equal(pm.hasLiveProcesses, true);
