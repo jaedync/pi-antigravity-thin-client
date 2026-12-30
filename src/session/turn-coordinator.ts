@@ -4498,12 +4498,16 @@ export class TurnCoordinator {
 				);
 			} catch (error) {
 				if (error instanceof PromptInactivityTimeoutError && !signal?.aborted) {
-					const turnOutcome = inspectAntigravityTurnOutcome({
-						config: this.currentConfig,
-						sessionId: ledger.agySessionId,
-						startStepIdx: pump.turnStartStepIdx,
-						stopReason: "end_turn",
-					});
+					const turnOutcome =
+						inspectAntigravityTurnOutcome({
+							config: this.currentConfig,
+							sessionId: ledger.agySessionId,
+							startStepIdx: pump.turnStartStepIdx,
+							stopReason: "end_turn",
+						}) ??
+						(writer.trailingStatusError
+							? classifyAntigravityTurnOutcome("end_turn", writer.trailingStatusError)
+							: undefined);
 					await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 						status: turnOutcome?.httpStatus ?? 504,
 					});
@@ -4814,12 +4818,19 @@ export class TurnCoordinator {
 				}
 
 				if (item.response.stopReason === "end_turn") {
-					const turnOutcome = inspectAntigravityTurnOutcome({
-						config: this.currentConfig,
-						sessionId: ledger.agySessionId,
-						startStepIdx: pump.turnStartStepIdx,
-						stopReason: item.response.stopReason,
-					});
+					const turnOutcome =
+						inspectAntigravityTurnOutcome({
+							config: this.currentConfig,
+							sessionId: ledger.agySessionId,
+							startStepIdx: pump.turnStartStepIdx,
+							stopReason: item.response.stopReason,
+						}) ??
+						(writer.trailingStatusError
+							? classifyAntigravityTurnOutcome(
+									item.response.stopReason,
+									writer.trailingStatusError,
+								)
+							: undefined);
 					if (turnOutcome) {
 						await this.emitUpstreamTelemetryForStep(ledger, pump, model, options, {
 							status: turnOutcome.httpStatus,
