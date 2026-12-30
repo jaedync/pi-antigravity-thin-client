@@ -289,6 +289,22 @@ describe("sessions that another extension confines", posix, () => {
 		});
 	});
 
+	it("gives a read-only session the user's own agent, with a shell only when that agent names no tools", async () => {
+		await withCoordinator(async ({ dir, config, coordinator, prompt }) => {
+			const agents = path.join(dir, ".gemini", "config", "agents");
+			fs.mkdirSync(agents, { recursive: true });
+			coordinator.setConfig({ ...config, agyCustomAgent: "mine" });
+			for (const [id, line, shell] of [["plain", "model: x", true], ["list", "tools: [read_file]", false], ["quoted", '"tools" : [read_file]', false]] as const) {
+				fs.writeFileSync(path.join(agents, "mine.md"), `---\nname: mine\n${line}\n---\nBe brief.\n`);
+				confinementRegistry().sessions.set(id, confinementOf(dir));
+				const { args } = await prompt(id);
+				const agentFile = fs.readFileSync(path.join(agents, args[args.indexOf("--agent") + 1], "agent.md"), "utf8");
+				assert.ok(agentFile.includes(`\n${line}\n`) && agentFile.endsWith("Be brief.\n"), agentFile);
+				assert.equal(agentFile.includes("run_command"), shell, agentFile);
+			}
+		});
+	});
+
 	it("runs a session that may write in its own folder and process, with agy's MCP servers", async () => {
 		await withCoordinator(async ({ dir, coordinator, prompt, main }) => {
 			const work = path.join(dir, "worktree");

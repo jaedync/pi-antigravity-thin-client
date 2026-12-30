@@ -304,7 +304,7 @@ function resolveManagedAgentMaterialization(
 		if (!profile.inheritMcp) {
 			mergedLines.push("inheritMcp: false");
 		}
-		if (!userCustomAgent.frontmatterLines.some((line) => line.startsWith("tools:"))) mergedLines.push(...tools);
+		if (!userCustomAgent.frontmatterLines.some((line) => /^["']?tools["']?\s*:/.test(line))) mergedLines.push(...tools);
 		if (profile.mountedPluginPaths.length > 0) {
 			mergedLines.push("plugins:");
 			for (const pluginPath of profile.mountedPluginPaths) {
