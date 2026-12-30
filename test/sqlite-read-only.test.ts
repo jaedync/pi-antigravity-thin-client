@@ -169,6 +169,25 @@ describe("read-only SQLite access on WAL databases", () => {
 		});
 	});
 
+	it("reads only the newest steps for the checkpoint of a long conversation", async () => {
+		await withTempWorkspace(async ({ config, convDir }) => {
+			const sessionId = "11111111-2222-3333-4444-666666666666";
+			const dbPath = path.join(convDir, `${sessionId}.db`);
+			createConversationDb(dbPath, { wal: true });
+			const change = (sql: string) => {
+				const writer = new DatabaseSync(dbPath);
+				try { writer.exec(sql); } finally { writer.close(); }
+			};
+			change("WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 1999) INSERT INTO steps (idx, step_type, status) SELECT i, 15, 3 FROM n");
+			const saved = await captureSqliteCheckpoint(config, sessionId);
+			assert.equal(saved?.steps, 2_000);
+			change("UPDATE steps SET status = 5 WHERE idx = 100");
+			assert.equal((await captureSqliteCheckpoint(config, sessionId))?.fingerprint, saved?.fingerprint, "an old step is not read again");
+			change("UPDATE steps SET status = 5 WHERE idx = 1998");
+			assert.notEqual((await captureSqliteCheckpoint(config, sessionId))?.fingerprint, saved?.fingerprint);
+		});
+	});
+
 	it("captures checkpoints, checks resume state, and inspects outcomes on closed WAL DBs", async () => {
 		await withTempWorkspace(async ({ config, convDir }) => {
 			const sessionId = "11111111-2222-3333-4444-555555555555";

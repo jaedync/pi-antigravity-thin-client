@@ -1,0 +1,106 @@
+import { createHash } from "node:crypto";
+import type { UserMessage } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AcpPromptBlock } from "../acp/protocol.ts";
+import type { BranchAnchor } from "./branch-anchor.ts";
+import { convertUserMessagesToPromptBlocks } from "./reconcile.ts";
+
+/**
+ * A mark goes into the branch before each prompt that goes to agy, with a digest of
+ * each block. Agy's database has the text blocks as they were sent. Together they
+ * tell which messages of the branch agy has, after Pi was killed in the middle of a
+ * turn, and whether another branch, another Pi session or another client prompted
+ * agy: its prompt has no mark here.
+ */
+export const AGY_PROMPT_CUSTOM_TYPE = "antigravity-acp-prompt";
+export interface AgyPromptMark {
+	readonly version: 1;
+	readonly agySessionId: string;
+	readonly blocks: readonly string[];
+	/** agy's last step before the prompt; -1 when it has none, or it could not be read. */
+	readonly afterStep: number;
+	/** A steering message that went out before Pi put it in its session (early-steer.ts). */
+	readonly early?: true;
+}
+
+/** A prompt in agy's database: its step and its text blocks. */
+export interface AgyPrompt {
+	readonly step: number;
+	readonly texts: readonly string[];
+}
+
+const IMAGE = "image:";
+const hash = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 16);
+const digests = (blocks: readonly AcpPromptBlock[]): string[] => blocks.map((block) => (block.type === "text" ? hash(block.text) : IMAGE + hash(JSON.stringify(block))));
+const digestsOf = (content: UserMessage["content"]): string => digests(convertUserMessagesToPromptBlocks([{ role: "user", content, timestamp: 0 }])).join();
+
+export const promptMark = (agySessionId: string, prompt: readonly AcpPromptBlock[], afterStep: number, early: boolean): AgyPromptMark =>
+	({ version: 1, agySessionId, blocks: digests(prompt), afterStep, ...(early ? { early } : {}) });
+
+function markOf(entry: SessionEntry, agySessionId: string): AgyPromptMark | undefined {
+	if (entry.type !== "custom" || entry.customType !== AGY_PROMPT_CUSTOM_TYPE) return undefined;
+	const mark = entry.data as AgyPromptMark | undefined;
+	return mark?.version === 1 && mark.agySessionId === agySessionId ? mark : undefined;
+}
+
+function userContentOf(entry: SessionEntry): UserMessage["content"] | undefined {
+	if (entry.type === "custom_message") return entry.content;
+	return entry.type === "message" && entry.message.role === "user" ? entry.message.content : undefined;
+}
+
+/**
+ * What the branch tells about the prompts to agy, with places in the branch: the
+ * marks after the anchor, the open marks (no reply follows them), and the user
+ * messages after that reply.
+ */
+function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAnchor) {
+	// Pi leaves out a failed reply before it tries again, and an extension a message of its own.
+	const leftOut = new Set(branch.flatMap((entry) => (entry.type === "context_edit" && entry.replacement === null ? [entry.targetId] : [])));
+	const reply = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant" && !leftOut.has(entry.id));
+	const marks = branch.flatMap((entry, place) => {
+		const mark = place > reply || place >= branch.length - since.length ? markOf(entry, anchor.agySessionId) : undefined;
+		return mark ? [{ ...mark, place, open: place > reply }] : [];
+	});
+	const messages = branch.flatMap((entry, place) => {
+		const content = place > reply && !leftOut.has(entry.id) ? userContentOf(entry) : undefined;
+		return content === undefined ? [] : [{ place, blocks: digestsOf(content) }];
+	});
+	return { marks, messages };
+}
+
+/**
+ * The messages of `pending`, the user messages at the end of a request, that agy does
+ * not have yet. `readPrompts` gives what agy's database has from a step on, oldest
+ * first. When agy has all of them, Pi tries the same request again. Undefined when
+ * agy got a prompt after the anchor that is not of this branch, or it cannot be read.
+ */
+export async function unsentMessages(
+	pending: readonly UserMessage[],
+	branch: readonly SessionEntry[],
+	at: BranchAnchor,
+	readPrompts: (fromStep: number) => Promise<readonly AgyPrompt[] | undefined>,
+): Promise<readonly UserMessage[] | undefined> {
+	const { marks, messages } = readBranch(branch, at);
+	const anchored = at.anchor.dbCheckpoint?.steps ?? Number.MAX_SAFE_INTEGER;
+	const prompts = await readPrompts(Math.min(anchored, ...marks.flatMap(({ open, afterStep }) => (open ? [afterStep + 1] : []))));
+	if (!prompts) return undefined;
+	const arrived: typeof marks = [];
+	for (const { step, texts } of prompts.toReversed()) {
+		const sent = texts.map(hash).join();
+		const found = marks.findLastIndex((mark) => mark.afterStep < step && mark.blocks.filter((block) => !block.startsWith(IMAGE)).join() === sent);
+		if (found === -1 && step >= anchored) return undefined;
+		if (found === -1) continue;
+		if (marks[found]!.open) arrived.push(marks[found]!);
+		marks.length = found;
+	}
+	const steers = arrived.flatMap((mark) => (mark.early ? [messages.find(({ place, blocks }) => place > mark.place && blocks === mark.blocks.join())] : []));
+	const unsent = pending.toReversed().filter((message) => {
+		const blocks = digestsOf(message.content);
+		// None when an extension shows a message in other words than the session has.
+		const same = messages.findLastIndex((one) => one.blocks === blocks);
+		const one = same === -1 ? undefined : messages.splice(same, 1)[0];
+		const cameEarly = one !== undefined && steers.includes(one);
+		return !cameEarly && !arrived.some((mark) => mark.blocks.join().includes(blocks) && (!one || mark.place > one.place));
+	});
+	return unsent.length > 0 ? unsent.toReversed() : pending;
+}

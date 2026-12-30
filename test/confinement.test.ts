@@ -51,6 +51,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { promptStep } from ${JSON.stringify(new URL("./agy-prompt-step.ts", import.meta.url).href)};
 const conversations = path.join(process.argv[process.argv.indexOf("--gemini-dir") + 1], "antigravity-cli", "conversations");
 const cwds = new Map();
 let toolCalls = 0;
@@ -98,7 +99,7 @@ rl.on("line", (line) => {
     const asked = params.prompt.map((block) => block.text).join("|");
     if (asked.includes("UNREAD")) return holdOn(id);
     const db = new DatabaseSync(path.join(conversations, params.sessionId + ".db"));
-    db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, NULL FROM steps").run();
+    db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(...params.prompt.map((block) => block.text)));
     db.close();
     fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
     const hold = /HOLD|TOOL/.test(asked);
@@ -166,7 +167,7 @@ async function withCoordinator(
 		now(): TurnCoordinator;
 		forget(sessionId: string): void;
 		/** What went into main's Pi session, and how often its branch was read. */
-		main: { entries: unknown[]; reads: number };
+		main: { entries: { type: "custom"; customType: string; data: { agySessionId: string } }[]; reads: number };
 	}) => Promise<void>,
 	toolMode: BridgeConfig["toolMode"] = DEFAULT_BRIDGE_CONFIG.toolMode,
 ): Promise<void> {
@@ -176,8 +177,8 @@ async function withCoordinator(
 	const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, toolMode, agyBin, geminiDir: path.join(dir, ".gemini") };
 	const processes = new AcpProcessManager();
 	const broker = new AgyTurnMirrorBroker();
-	const main = { entries: [] as unknown[], reads: 0 };
-	const pi = { appendEntry: (...entry: unknown[]) => void main.entries.push(entry), getSessionName: () => undefined, setSessionName() {} } as unknown as ExtensionAPI;
+	const main = { entries: [] as { type: "custom"; customType: string; data: { agySessionId: string } }[], reads: 0 };
+	const pi = { appendEntry: (customType: string, data: { agySessionId: string }) => void main.entries.push({ type: "custom", customType, data }), getSessionName: () => undefined, setSessionName() {} } as unknown as ExtensionAPI;
 	const context = {
 		hasUI: false,
 		cwd: dir,
@@ -186,7 +187,7 @@ async function withCoordinator(
 			getSessionId: () => "main",
 			getBranch: () => {
 				main.reads++;
-				return [];
+				return main.entries;
 			},
 		},
 		ui: { setStatus() {}, notify() {} },
@@ -323,7 +324,7 @@ describe("sessions that another extension confines", posix, () => {
 			const resumed = await prompt("writer", "Go on");
 			assert.equal(resumed.agySession, served.agySession);
 			assert.equal(resumed.cwd, work);
-			assert.deepEqual(main.entries, [], "its anchor does not go into main's session");
+			assert.deepEqual([...new Set(main.entries.map(({ data }) => data.agySessionId))], [own.agySession], "nothing of the writer goes into main's session");
 			assert.equal(main.reads, reads, "main's branch does not restore it");
 		});
 	});

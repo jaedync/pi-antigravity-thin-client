@@ -11,6 +11,7 @@ import {
 	resolveAgyConversationsDir,
 } from "../config.ts";
 import { computeTranscriptDigest, type PreloadedSqliteTurn } from "./reconcile.ts";
+import { branchAnchor } from "./branch-anchor.ts";
 import { openSqliteReadOnly } from "./sqlite-read-only.ts";
 
 export const AGY_SESSION_ANCHOR_CUSTOM_TYPE = "antigravity-acp-state";
@@ -48,6 +49,8 @@ export interface AgySessionAnchor {
 	dbCheckpoint?: SqliteDbCheckpoint;
 	/** Fork: the turn was cut off, so agy also has what it did after these messages. */
 	cutOff?: true;
+	/** Fork: names this anchor. It is found by its place in the session tree only (branch-anchor.ts); older anchors have no name. */
+	id?: string;
 }
 
 export type AnchorMatchResult =
@@ -116,6 +119,8 @@ export function findBranchAnchorForHistory(options: {
 	toolMode: ToolMode;
 	mountDigest: string;
 	config: BridgeConfig;
+	/** Fork: the entries are not a branch of Pi's session (confinement.ts), so an anchor's place says nothing. */
+	noBranch?: boolean;
 }): AnchorMatchResult {
 	const { branchEntries, priorMessages, toolMode, mountDigest, config } = options;
 	if (branchEntries.length === 0) {
@@ -124,6 +129,10 @@ export function findBranchAnchorForHistory(options: {
 
 	const fullPriorDigest = computeTranscriptDigest(priorMessages);
 	let bestForkCandidate: AgySessionAnchor | undefined;
+
+	// Fork: the newest anchor stands for this branch, whatever a request shows of its messages.
+	const byPlace = toolMode === "agy-tools" && !options.noBranch;
+	const ofBranch = byPlace ? branchAnchor(branchEntries)?.anchor : undefined;
 
 	// 从分支叶子向根节点逆序查找最近的合法锚点
 	for (let i = branchEntries.length - 1; i >= 0; i--) {
@@ -138,6 +147,8 @@ export function findBranchAnchorForHistory(options: {
 		if (!anchor.importedRaw && anchor.mountDigest !== mountDigest) continue;
 		if (!hasLocalConversationDb(config, anchor.agySessionId)) continue;
 
+		if (anchor === ofBranch) return { kind: "exact", anchor };
+		if (byPlace && anchor.id !== undefined) continue;
 		if (
 			anchor.messageCount === priorMessages.length &&
 			anchor.transcriptDigest === fullPriorDigest
@@ -194,15 +205,22 @@ const REQUIRED_TABLES = [
 	"parent_references",
 ] as const;
 
+/**
+ * Fork: the fingerprint covers the newest steps only. agy adds steps at the end and cuts from the end, so
+ * a changed conversation shows there. This runs on Pi's main thread at the end of each turn: over the whole
+ * database (400 MB for 41,000 steps) it stopped Pi for more than a minute when the disk was busy.
+ */
+const FINGERPRINT_STEPS = 512;
+
 function computeStepsPrefixFingerprint(
 	db: import("node:sqlite").DatabaseSync,
 	limitSteps: number,
 ): string {
 	const rows = db
 		.prepare(
-			"SELECT idx, step_type, status, COALESCE(length(step_payload), 0) AS plen FROM steps WHERE idx < ? ORDER BY idx ASC",
+			"SELECT idx, step_type, status, COALESCE(length(step_payload), 0) AS plen FROM steps WHERE idx >= ? AND idx < ? ORDER BY idx ASC",
 		)
-		.all(limitSteps) as Array<{ idx: number; step_type: number; status: number; plen: number }>;
+		.all(limitSteps - FINGERPRINT_STEPS, limitSteps) as Array<{ idx: number; step_type: number; status: number; plen: number }>;
 
 	const hash = crypto.createHash("sha256");
 	for (const row of rows) {
@@ -640,7 +658,7 @@ function readProtobufVarint64(buf: Uint8Array, offset: number): [number | bigint
 	return undefined;
 }
 
-function parseRawProtobufFields(buf: Uint8Array): RawProtobufField[] {
+export function parseRawProtobufFields(buf: Uint8Array): RawProtobufField[] {
 	const fields: RawProtobufField[] = [];
 	let pos = 0;
 	while (pos < buf.length) {

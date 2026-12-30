@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
@@ -26,6 +27,7 @@ import {
 	AUXILIARY_REFUSED,
 	enforceThinClientPolicy,
 	NO_NEW_PROMPT_REFUSED,
+	REPLAY_REFUSED,
 	RESUME_DIVERGED_REFUSED,
 	ThinClientPolicyError,
 	trailingUserMessages,
@@ -112,9 +114,12 @@ import {
 	readSqliteUpstreamRequestsSince,
 	type SqliteUpstreamQueryResult,
 	waitForSqliteToolStepsSettled,
+	type SqliteDbCheckpoint,
 } from "./checkpoint-sync.ts";
-import { checkAgyConversationSinceAnchor, countUserInputStepsSince } from "./agy-resume.ts";
+import { checkAgyConversationSinceAnchor, countUserInputStepsSince, hasSteps, readPromptsSince } from "./agy-resume.ts";
 import { isAgyOwnedMirrorStep } from "./aborted-agy-turn.ts";
+import { branchAnchor } from "./branch-anchor.ts";
+import { AGY_PROMPT_CUSTOM_TYPE, promptMark, unsentMessages } from "./prompt-mark.ts";
 import {
 	ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX,
 	classifyAntigravityTurnOutcome,
@@ -459,6 +464,10 @@ interface ManagedSessionLedger {
 	lastActivityAtMs: number;
 	/** Fork (idle-release.ts): transcript digest of the last turn anchor written for this session. */
 	anchoredTranscriptDigest?: string;
+	/** Fork: the `id` of the anchor that this session wrote last, or came from. */
+	anchorId?: string;
+	/** Fork: the user moved in the session tree since the last prompt. */
+	movedInTree?: boolean;
 	/** Fork: SQLite step watermark captured before the first `session/prompt` of the current turn. */
 	lastPromptStartStepIdx?: number;
 	/** Fork: initial SQLite step index before the most recent Pi-owned turn began. */
@@ -1035,7 +1044,7 @@ export class TurnCoordinator {
 		this.startTrackedSessionPrompt(ledger, pump, {
 			sessionId: ledger.agySessionId,
 			prompt: [...steer.blocks],
-		});
+		}, true);
 		pump.accountedOutputTokens = 0;
 		pump.intermediateStepCount = 0;
 		pump.lastAccountedWindowUsed = undefined;
@@ -1186,6 +1195,12 @@ export class TurnCoordinator {
 		await this.teardownLedger(ledger);
 	}
 
+	/** Fork: the user moved in the session tree. The next prompt looks whether agy's live session is still the one of that place. */
+	followTree(piSessionId: string): void {
+		const ledger = this.ledgers.get(piSessionId);
+		if (ledger) ledger.movedInTree = true;
+	}
+
 	/** Fork: a session must not go on in a process that was not started for its confinement of now (confinement.ts). */
 	private async dropOtherwiseConfined(piSessionKey: string): Promise<void> {
 		const ledger = this.ledgers.get(piSessionKey);
@@ -1259,6 +1274,41 @@ export class TurnCoordinator {
 		});
 	}
 
+	private anchorOf(ledger: ManagedSessionLedger, dbCheckpoint: SqliteDbCheckpoint | undefined): AgySessionAnchor {
+		return {
+			version: 1,
+			agySessionId: ledger.agySessionId,
+			toolMode: ledger.toolMode,
+			transcriptDigest: ledger.syncedTranscriptDigest,
+			messageCount: ledger.syncedMessageCount,
+			id: randomUUID(),
+			mountDigest: ledger.mountDigest,
+			toolsDigest: ledger.toolsDigest,
+			...(ledger.syncedProjectedCount > 0
+				? {
+						projectionDigest: ledger.syncedProjectionDigest,
+						projectedCount: ledger.syncedProjectedCount,
+					}
+				: {}),
+			...(typeof ledger.usedTokens === "number" ? { usedTokens: ledger.usedTokens } : {}),
+			dbCheckpoint,
+		};
+	}
+
+	/**
+	 * Fork: a turn can run for days, and persistTurnAnchor waits for its end. So agy's
+	 * session gets an anchor before its first prompt, and it is found again when Pi is
+	 * killed in that turn.
+	 */
+	private async anchorNewSession(ledger: ManagedSessionLedger): Promise<void> {
+		const session = this.sessionOf(ledger);
+		if (!session || branchAnchor(session.getBranch())?.anchor.agySessionId === ledger.agySessionId) return;
+		const dbCheckpoint = await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId, []);
+		const anchor = this.anchorOf(ledger, dbCheckpoint ?? { steps: 0, generations: 0, executions: 0, fingerprint: "" });
+		this.pi.appendEntry(AGY_SESSION_ANCHOR_CUSTOM_TYPE, anchor);
+		ledger.anchorId = anchor.id;
+	}
+
 	/** 在每轮对话正常稳定完结时，将最新会话锚点（含可选 SQLite 检查点）追加进 Pi `.jsonl` 分支 */
 	async persistTurnAnchor(
 		messagesSnapshot?: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
@@ -1281,7 +1331,7 @@ export class TurnCoordinator {
 
 		const key = this.resolveCurrentPiSessionKey(piSessionId);
 		const ledger = this.ledgers.get(key);
-		if (!ledger || ledger.activePump || ledger.parkedCalls.size > 0) {
+		if (!ledger || ledger.movedInTree || ledger.activePump || ledger.parkedCalls.size > 0) {
 			return;
 		}
 		if (isFailedOrAbortedTurn) {
@@ -1337,23 +1387,11 @@ export class TurnCoordinator {
 			ledger.syncedMessageCount = messagesSnapshot.length;
 			ledger.syncedTranscriptDigest = computeTranscriptDigest(messagesSnapshot);
 		}
-		const anchor: AgySessionAnchor = {
-			version: 1,
-			agySessionId: ledger.agySessionId,
-			toolMode: ledger.toolMode,
-			transcriptDigest: ledger.syncedTranscriptDigest,
-			messageCount: ledger.syncedMessageCount,
-			mountDigest: ledger.mountDigest,
-			toolsDigest: ledger.toolsDigest,
-			...(ledger.syncedProjectedCount > 0
-				? {
-						projectionDigest: ledger.syncedProjectionDigest,
-						projectedCount: ledger.syncedProjectedCount,
-					}
-				: {}),
-			...(typeof ledger.usedTokens === "number" ? { usedTokens: ledger.usedTokens } : {}),
-			dbCheckpoint,
-		};
+		// Fork: an anchor without a checkpoint is no use after a restart (agy's database was
+		// locked just now). The one before it is, and the marks tell what came after it.
+		const before = dbCheckpoint ? undefined : branchAnchor(this.sessionOf(ledger)?.getBranch() ?? [])?.anchor;
+		if (before?.dbCheckpoint && before.agySessionId === ledger.agySessionId) return;
+		const anchor = this.anchorOf(ledger, dbCheckpoint);
 
 		if (ledger.conn.profile.confinement) {
 			this.keepConfinedAnchor(ledger, anchor);
@@ -1362,6 +1400,7 @@ export class TurnCoordinator {
 		try {
 			this.pi.appendEntry(AGY_SESSION_ANCHOR_CUSTOM_TYPE, anchor);
 			ledger.anchoredTranscriptDigest = anchor.transcriptDigest;
+			ledger.anchorId = anchor.id;
 		} catch {
 			// 非持久化模式或只读上下文下忽略
 			return;
@@ -2192,7 +2231,7 @@ export class TurnCoordinator {
 				}
 				await this.discardWedgedLedger(idleCandidate);
 			} else {
-				const continuationPrompts = this.tryExtractIncrementalUserPrompts(
+				const continuationPrompts = await this.tryExtractIncrementalUserPrompts(
 					idleCandidate,
 					visibleMessages,
 				);
@@ -2313,18 +2352,36 @@ export class TurnCoordinator {
 		);
 	}
 
-	private tryExtractIncrementalUserPrompts(
+	/** Fork: Pi's session, when this agy session is the one of its branch and not of a subagent or a confined run. */
+	private sessionOf(ledger: ManagedSessionLedger): ExtensionContext["sessionManager"] | undefined {
+		const session = this.activeContext?.sessionManager;
+		const isIts = ledger.toolMode === "agy-tools" && !ledger.conn.profile.confinement && session?.getSessionId?.() === ledger.piSessionKey && typeof session.getBranch === "function";
+		return isIts ? session : undefined;
+	}
+
+	private async tryExtractIncrementalUserPrompts(
 		ledger: ManagedSessionLedger,
 		visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
-	): AcpPromptBlock[] | undefined {
-		if (ledger.initialReplayPending || visibleMessages.length <= ledger.syncedMessageCount) {
-			return undefined;
+	): Promise<AcpPromptBlock[] | undefined> {
+		if (ledger.initialReplayPending) return undefined;
+		const branch = this.sessionOf(ledger)?.getBranch();
+		if (branch && ledger.anchorId !== undefined) {
+			// Fork: its place in the tree counts, not the text of a request: extensions leave
+			// out messages, and another branch can have the same text.
+			const at = branchAnchor(branch);
+			if (at?.anchor.id !== ledger.anchorId) return undefined;
+			// This agy process has had the conversation all along, so it also goes on without a database.
+			const unsent = await unsentMessages(trailingUserMessages(visibleMessages), branch, at, async (step) => (await readPromptsSince(this.currentConfig, ledger.agySessionId, step)) ?? []);
+			if (!unsent) return undefined;
+			ledger.movedInTree = false;
+			const blocks = convertUserMessagesToPromptBlocks(unsent);
+			return blocks.length > 0 ? blocks : undefined;
 		}
-		const prefix = visibleMessages.slice(0, ledger.syncedMessageCount);
-		if (computeTranscriptDigest(prefix) !== ledger.syncedTranscriptDigest) {
-			return undefined;
-		}
-		const delta = visibleMessages.slice(ledger.syncedMessageCount);
+		if (ledger.movedInTree) return undefined;
+		const { syncedMessageCount: count, syncedTranscriptDigest } = ledger;
+		if (visibleMessages.length < count || computeTranscriptDigest(visibleMessages.slice(0, count)) !== syncedTranscriptDigest) return undefined;
+		if (visibleMessages.length === count) return undefined;
+		const delta = visibleMessages.slice(count);
 		if (delta.every((m): m is UserMessage => m.role === "user")) {
 			const blocks = convertUserMessagesToPromptBlocks(delta);
 			return blocks.length > 0 ? blocks : undefined;
@@ -3434,19 +3491,25 @@ export class TurnCoordinator {
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
 			const confinedAnchor = confinedAnchors().get(params.piSessionKey);
+			// Fork: the branch of Pi's session says nothing about a subagent's.
+			const session = this.activeContext?.sessionManager;
 			const branchEntries = confinement
 				? confinedAnchor ? [confinedAnchor] : []
-				: (this.activeContext?.sessionManager?.getBranch?.() ?? []);
+				: session?.getSessionId?.() === params.piSessionKey ? (session.getBranch?.() ?? []) : [];
+			const ofBranch = confinement ? undefined : branchAnchor(branchEntries)?.anchor;
+			const mayHaveMessages = ofBranch !== undefined && (await hasSteps(this.currentConfig, ofBranch.agySessionId)) !== false;
 			let anchorMatch =
-				!params.skipAnchorRestore && priorHistory.length > 0 && pendingUserMessages.length > 0
+				!params.skipAnchorRestore && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({
 							branchEntries,
 							priorMessages: priorHistory,
 							toolMode: this.currentConfig.toolMode,
 							mountDigest: params.mountDigest,
 							config: this.currentConfig,
+							noBranch: confinement !== undefined,
 						})
 					: ({ kind: "none" } as const);
+			let unsent: readonly UserMessage[] = pendingUserMessages;
 
 			// 自愈校验：若历史锚点指向的本地库缺失 trajectory_metadata_blob（以及 pi-tools 模式下的 pi-bridge 规格），
 			// 跳过直接恢复/分叉，改由路径 3 通过官方模板重建，防止回退或加载受损裸库。
@@ -3489,11 +3552,18 @@ export class TurnCoordinator {
 					);
 					if (since === "lost") {
 						anchorMatch = { kind: "none" };
-					} else if (since === "prompted") {
-						if (!this.currentConfig.enableSqliteFork) {
-							throw new ThinClientPolicyError(RESUME_DIVERGED_REFUSED);
+					} else {
+						// Fork: when Pi was killed in the middle of a turn, the prompts are of this branch.
+						const at = branchAnchor(branchEntries);
+						const left = at?.anchor === anchor ? await unsentMessages(pendingUserMessages, branchEntries, at, (step) => readPromptsSince(this.currentConfig, anchor.agySessionId, step)) : undefined;
+						if (left) {
+							unsent = left;
+						} else if (since === "prompted") {
+							if (!this.currentConfig.enableSqliteFork) {
+								throw new ThinClientPolicyError(RESUME_DIVERGED_REFUSED);
+							}
+							anchorMatch = { kind: "forkable", anchor };
 						}
-						anchorMatch = { kind: "forkable", anchor };
 					}
 				} else if (!anchor.importedRaw || (await readCurrentMaxSqliteStepIdx(this.currentConfig, anchor.agySessionId)) < 0) {
 					// 无检查点的旧桥接锚点无法校验轨迹位置。原生导入仍读取非空源会话。
@@ -3512,7 +3582,7 @@ export class TurnCoordinator {
 						anchorMatch.anchor.usedTokens,
 					))
 			) {
-				const pendingBlocks = convertUserMessagesToPromptBlocks(pendingUserMessages);
+				const pendingBlocks = convertUserMessagesToPromptBlocks(unsent);
 				const pendingPlan = this.currentConfig.enableSqliteFork
 					? buildPromptBlocksPreloadPlan(pendingBlocks, {
 							segmentLabel: "user-message-part",
@@ -3589,7 +3659,8 @@ export class TurnCoordinator {
 						syncedProjectedCount = anchorMatch.anchor.projectedCount ?? 0;
 					} catch (error) {
 						sessionInfo = undefined;
-						if (params.signal?.aborted) {
+						// Fork: the conversation is there, so the next request can open it.
+						if (params.signal?.aborted || !this.currentConfig.enableSqliteFork) {
 							throw error;
 						}
 					}
@@ -3685,6 +3756,8 @@ export class TurnCoordinator {
 
 			// 路径 3：新建会话并重放历史（超出单步 64k 安全线时优先经官方 session/new 模板克隆 + 多步预注入 + session/resume 零额外调用恢复，失败则平滑降级为单步安全重放）
 			if (!sessionInfo || !initialPromptBlocks) {
+				// Fork: not again what agy may have in this branch's own conversation.
+				if (mayHaveMessages) throw new ThinClientPolicyError(REPLAY_REFUSED);
 				const replayPlan = buildFreshReplayPlan({
 					visibleMessages: params.visibleMessages,
 					workspaceContextBlock: params.workspaceContextBlock,
@@ -3788,6 +3861,7 @@ export class TurnCoordinator {
 				warnedUnsupportedModes: new Set<string>(),
 				pendingPreloadedTurns: appliedPreloadedTurns,
 				initialReplayPending: priorHistory.length > 0 && !priorHistoryRestored,
+				anchorId: anchorMatch.kind === "exact" && anchorMatch.anchor.agySessionId === sessionInfo.sessionId ? anchorMatch.anchor.id : undefined,
 				syncedMessageCount: priorHistory.length,
 				syncedTranscriptDigest: computeTranscriptDigest(priorHistory),
 				syncedProjectionDigest,
@@ -3935,6 +4009,7 @@ export class TurnCoordinator {
 		ledger: ManagedSessionLedger,
 		pump: ActiveTurnPump,
 		outboundPayload: { sessionId: string; prompt: AcpPromptBlock[] },
+		early = false,
 	): void {
 		this.httpMcpBridge.clearSessionCancelled(ledger.agySessionId);
 		const now = Date.now();
@@ -3943,6 +4018,9 @@ export class TurnCoordinator {
 		const promptSeq = ++pump.promptSeq;
 		pump.finished = false;
 		pump.turnStartStepIdx = snapshotTurnStepWatermark(this.currentConfig, ledger.agySessionId);
+		if (this.sessionOf(ledger)) {
+			this.pi.appendEntry(AGY_PROMPT_CUSTOM_TYPE, promptMark(ledger.agySessionId, outboundPayload.prompt, pump.turnStartStepIdx, early));
+		}
 		if (pump.initialTurnStartStepIdx < 0) {
 			pump.initialTurnStartStepIdx = pump.turnStartStepIdx;
 		}
@@ -4321,6 +4399,7 @@ export class TurnCoordinator {
 		if (replaced && typeof replaced === "object" && "prompt" in replaced) {
 			payload = replaced as typeof payload;
 		}
+		await this.anchorNewSession(ledger);
 		if (options?.signal?.aborted || writer.isTerminated) {
 			if (!writer.isTerminated) writer.fail("aborted", "Request aborted by user");
 			return false;

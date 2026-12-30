@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { ANTIGRAVITY_PROVIDER_ID } from "../src/catalog/model-discovery.ts";
+import { branchAnchor } from "../src/session/branch-anchor.ts";
+import { AGY_SESSION_ANCHOR_CUSTOM_TYPE, type AgySessionAnchor } from "../src/session/checkpoint-sync.ts";
+import { AGY_PROMPT_CUSTOM_TYPE, type AgyPrompt, promptMark, unsentMessages } from "../src/session/prompt-mark.ts";
+import { convertUserMessagesToPromptBlocks } from "../src/session/reconcile.ts";
+
+const text = (value: string) => ({ type: "text" as const, text: value });
+const user = (value: string): UserMessage => ({ role: "user", content: value, timestamp: 1 });
+const image = (data: string, ...texts: string[]): UserMessage => ({ role: "user", content: [...texts.map(text), { type: "image", data, mimeType: "image/png" }], timestamp: 1 });
+const message = (value: string | UserMessage) => (typeof value === "string" ? user(value) : value);
+
+/** A Pi session and agy's database, without the client between them. */
+function conversation(agySessionId = "agy") {
+	const session = SessionManager.inMemory("/tmp");
+	const agy: AgyPrompt[] = [];
+	let steps = 0;
+	const agyGets = (texts: string[]) => void agy.push({ step: steps++, texts });
+	const reply = (stopReason: AssistantMessage["stopReason"] = "stop") => (steps++, session.appendMessage({
+		role: "assistant", content: [text("reply")], api: "antigravity-acp", provider: ANTIGRAVITY_PROVIDER_ID, model: "m", stopReason, timestamp: 1,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	}));
+	const anchor = () => {
+		session.appendCustomEntry(AGY_SESSION_ANCHOR_CUSTOM_TYPE, { version: 1, agySessionId, toolMode: "agy-tools", transcriptDigest: "", messageCount: 0, mountDigest: "", toolsDigest: "", dbCheckpoint: { steps, generations: 0, executions: 0, fingerprint: "" } } satisfies AgySessionAnchor);
+	};
+	anchor();
+	return {
+		session, agyGets, reply, anchor,
+		types: (value: string | UserMessage) => session.appendMessage(message(value)),
+		/** Pi tries again after this. */
+		fails: (anchored = false) => {
+			const failed = reply("error");
+			if (anchored) anchor();
+			session.appendContextEdit(failed, null);
+		},
+		/** `early`: a steering message, which Pi puts in its session after this. */
+		sends: (messages: (string | UserMessage)[], { arrives = true, to = agySessionId, early = false } = {}) => {
+			const blocks = convertUserMessagesToPromptBlocks(messages.map(message));
+			session.appendCustomEntry(AGY_PROMPT_CUSTOM_TYPE, promptMark(to, blocks, steps - 1, early));
+			if (arrives) agyGets(blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])));
+		},
+		/** The texts of `pending` that go out next. */
+		unsent: async (...pending: (string | UserMessage)[]) => {
+			const branch = session.getBranch();
+			const at = branchAnchor(branch);
+			assert.ok(at);
+			const messages = pending.map(message);
+			return (await unsentMessages(messages, branch, at, async (from) => agy.filter(({ step }) => step >= from)))?.map((left) => pending[messages.indexOf(left)]);
+		},
+	};
+}
+
+describe("the messages that agy does not have yet", async () => {
+	it("are all of them after a turn that ended", async () => {
+		const c = conversation();
+		c.types("go on"); c.sends(["go on"]); c.reply(); c.anchor();
+		c.types("go on");
+		assert.deepEqual(await c.unsent("go on"), ["go on"]);
+	});
+
+	it("are the new ones when Pi was killed before the reply, however often", async () => {
+		const c = conversation();
+		c.types("a"); c.sends(["a"], { arrives: false });
+		assert.deepEqual(await c.unsent("a", "b"), ["a", "b"], "the kill came before the prompt went out");
+		c.types("b"); c.sends(["a", "b"]);
+		assert.deepEqual(await c.unsent("a", "b", "c"), ["c"]);
+		c.types("c"); c.sends(["c"]);
+		assert.deepEqual(await c.unsent("a", "b", "c", "d"), ["d"]);
+	});
+
+	it("are the new ones when Pi was killed between two steps, also with the same text as an earlier one", async () => {
+		const c = conversation();
+		c.types("go on"); c.sends(["go on"]); c.reply("toolUse");
+		c.types("go on");
+		assert.deepEqual(await c.unsent("go on"), ["go on"]);
+	});
+
+	it("have one with the same text as the prompt before it, when only that one arrived", async () => {
+		const c = conversation();
+		c.types("go on"); c.sends(["go on"]); c.reply("toolUse");
+		c.types("go on"); c.sends(["go on"], { arrives: false });
+		assert.deepEqual(await c.unsent("go on", "b"), ["go on", "b"]);
+	});
+
+	it("are without a steering message that went out early", async () => {
+		const c = conversation();
+		c.types("a"); c.sends(["a"]); c.reply("toolUse");
+		c.sends(["steer"], { early: true });
+		c.types("steer");
+		assert.deepEqual(await c.unsent("steer", "b"), ["b"]);
+		c.sends(["steer"], { early: true });
+		c.types("steer");
+		assert.deepEqual(await c.unsent("steer", "steer", "b"), ["b"], "typed twice");
+	});
+
+	it("are without the prompt of a failed reply that Pi left out; alone it goes out again", async () => {
+		for (const anchored of [false, true]) {
+			const c = conversation();
+			c.types("a"); c.sends(["a"]); c.fails(anchored);
+			assert.deepEqual(await c.unsent("a"), ["a"], "Pi tries again");
+			assert.deepEqual(await c.unsent("a", "b"), ["b"], "the user goes on");
+		}
+	});
+
+	it("have one that no request showed before", async () => {
+		const c = conversation();
+		c.session.appendCustomMessageEntry("chat", "hidden", true);
+		c.types("a"); c.sends(["a"]);
+		assert.deepEqual(await c.unsent("hidden", "a", "b"), ["hidden", "b"]);
+	});
+
+	it("have one with the same text as a prompt that went out twice, but came once", async () => {
+		const c = conversation();
+		c.types("a"); c.sends(["a"], { arrives: false }); c.sends(["a"]); c.fails(true);
+		c.types("a");
+		assert.deepEqual(await c.unsent("a", "a", "b"), ["a", "b"]);
+	});
+
+	it("are without one that an extension shows in other words than the session has", async () => {
+		const c = conversation();
+		c.types("a"); c.sends(["a, in other words"]);
+		assert.deepEqual(await c.unsent("a, in other words", "b"), ["b"]);
+	});
+
+	it("have a new one with the same text as one that went out twice, and came twice", async () => {
+		const c = conversation();
+		c.session.appendCustomMessageEntry("chat", "note", true);
+		c.types("go on");
+		for (let attempt = 0; attempt < 2; attempt++) { c.sends(["note", "go on"]); c.fails(); }
+		c.types("go on");
+		assert.deepEqual(await c.unsent("note", "go on", "go on"), ["go on"]);
+	});
+
+	it("have an image with a text that agy got with another image", async () => {
+		const c = conversation();
+		const [first, second] = [image("1", "look"), image("2", "look")];
+		c.types(first); c.sends([first]);
+		assert.deepEqual(await c.unsent(first, second), [second]);
+	});
+
+	it("have an image with a text that agy got without it, but not an image alone that agy got", async () => {
+		const c = conversation();
+		c.session.appendCustomMessageEntry("chat", "look", true);
+		const [alone, both] = [image("1"), image("2", "look")];
+		c.types(alone); c.sends(["look", alone]);
+		c.types(both);
+		assert.deepEqual(await c.unsent(alone, both, "b"), [both, "b"]);
+	});
+
+	it("cannot be told when another branch, another Pi session or another client prompted agy", async () => {
+		const c = conversation();
+		c.types("a"); c.sends(["a"], { arrives: false });
+		c.agyGets(["of another one"]);
+		assert.equal(await c.unsent("a", "b"), undefined, "a mark for a prompt that did not arrive is no excuse");
+		const other = conversation();
+		other.sends(["a"], { arrives: false, to: "another agy session" });
+		other.agyGets(["a"]);
+		assert.equal(await other.unsent("a"), undefined);
+	});
+
+	it("are right after any order of events", async () => {
+		let seed = 7;
+		const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+		const values = ["a", "b", image("1"), image("1", "a"), image("2", "a")];
+		type Shown = { value: string | UserMessage; has: boolean; note?: string };
+		for (let run = 0; run < 3_000; run++) {
+			const c = conversation();
+			/** The messages after the last reply that Pi shows, and whether agy has each. */
+			let shown: Shown[] = [];
+			const left = () => shown.filter(({ has }) => !has);
+			const content = (messages: readonly (string | UserMessage)[]) => messages.map((value) => JSON.stringify(message(value).content)).sort();
+			for (let event = 0; event < 14; event++) {
+				const value = values[random(values.length)]!;
+				if (typeof value === "string" && random(3) === 0) shown.push({ value, has: false, note: c.session.appendCustomMessageEntry("chat", value, true) });
+				else { c.types(value); shown.push({ value, has: false }); }
+				const note = shown.find((one) => one.note);
+				if (note && random(4) === 0) {
+					c.session.appendContextEdit(note.note!, null);
+					shown = shown.filter((one) => one !== note);
+					if (shown.length === 0) continue;
+				}
+				const next = left().length > 0 ? left() : shown;
+				assert.deepEqual(content(await c.unsent(...shown.map((one) => one.value)) as string[] ?? ["refused"]), content(next.map((one) => one.value)), `run ${run}, event ${event}`);
+				const arrives = random(4) > 0;
+				c.sends(next.map((one) => one.value), { arrives });
+				if (!arrives) continue; // killed
+				for (const one of next) one.has = true;
+				const kind = random(5);
+				if (kind === 0) continue; // killed
+				if (kind === 1) { c.fails(random(2) === 0); continue; }
+				c.reply(kind === 2 ? "toolUse" : "stop");
+				shown = [];
+				if (kind > 2) c.anchor();
+				else for (let steers = random(3); steers > 0; steers--) {
+					c.sends(["a"], { early: true });
+					c.types("a");
+					shown.push({ value: "a", has: true });
+				}
+			}
+			c.agyGets(["of another one"]);
+			assert.equal(await c.unsent("a"), undefined);
+		}
+	});
+});

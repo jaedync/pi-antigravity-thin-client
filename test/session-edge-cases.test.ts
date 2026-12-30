@@ -28,6 +28,9 @@ import {
 } from "../src/tools/agy-mirror-tools.ts";
 import { interactiveContext, interactiveToolContext } from "./human-input.ts";
 
+/** The anchors of turns; the first one is written before the first prompt. */
+const anchorsIn = <T extends { customType: string }>(entries: readonly T[]) => entries.filter((entry) => entry.customType === AGY_SESSION_ANCHOR_CUSTOM_TYPE).slice(1);
+
 const TEST_MODEL: Model<"antigravity-acp"> = {
 	id: "gemini-4-neon",
 	name: "Gemini 4 Neon",
@@ -662,7 +665,8 @@ describe("session coordination and resume edge cases", () => {
 			geminiDir: path.join(root, ".gemini"),
 		};
 		const broker = new AgyTurnMirrorBroker();
-		const coordinator = new TurnCoordinator(createStubPi(), new AcpProcessManager(), broker, config);
+		const entries: { type: "custom"; customType: string; data: unknown }[] = [];
+		const coordinator = new TurnCoordinator(createStubPi({ onAppendEntry: (customType, data) => void entries.push({ type: "custom", customType, data }) }), new AcpProcessManager(), broker, config);
 		const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 			name: t.name,
 			description: t.description,
@@ -670,7 +674,7 @@ describe("session coordination and resume edge cases", () => {
 		}));
 		const piSessionId = "edge-t1-live";
 		coordinator.setActiveContext(
-			interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => [] } }),
+			interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
 		);
 
 		try {
@@ -750,7 +754,7 @@ describe("session coordination and resume edge cases", () => {
 			const broker = new AgyTurnMirrorBroker();
 			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
 			coordinator.setActiveContext(
-				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
+				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries, getEntries: () => entries } }),
 			);
 			const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 				name: t.name,
@@ -792,7 +796,7 @@ describe("session coordination and resume edge cases", () => {
 					[1, 15, 3],
 				]);
 				await firstProc.coordinator.persistTurnAnchor([turn1User, turn1], piSessionId);
-				assert.equal(entries.length, 1);
+				assert.equal(anchorsIn(entries).length, 1);
 			} finally {
 				await firstProc.coordinator.dispose();
 			}
@@ -894,11 +898,17 @@ describe("session coordination and resume edge cases", () => {
 			});
 			assert.equal(matchFailed.kind, "exact");
 
-			// Delta containing a toolResult -> must NOT match as exact.
-			const a2Tool = makeAssistant("", "toolUse", 4);
+			/** The session after the anchor, as Pi writes it. */
+			const branchWith = (messages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[]): SessionEntry[] => [
+				...entries,
+				...messages.map((message, i): SessionEntry => ({ type: "message", id: `m${i}`, parentId: null, timestamp: "2026-11-26T00:00:00Z", message })),
+			];
+
+			// Tool steps of another model after the anchor -> must NOT match as exact.
+			const a2Tool = { ...makeAssistant("", "toolUse", 4), provider: "anthropic" };
 			const tr2 = makeToolResult("call-1", 5);
 			const matchWithTool = findBranchAnchorForHistory({
-				branchEntries: entries,
+				branchEntries: branchWith([u2, a2Tool, tr2, a3Aborted]),
 				priorMessages: [u1, a1, u2, a2Tool, tr2, a3Aborted],
 				toolMode: "agy-tools",
 				mountDigest: "m1",
@@ -906,10 +916,10 @@ describe("session coordination and resume edge cases", () => {
 			});
 			assert.equal(matchWithTool.kind, "none");
 
-			// Delta containing a completed assistant turn before a later error -> must NOT match as exact.
-			const a2Done = makeAssistant("completed", "stop", 4);
+			// A completed turn of another model before a later error -> must NOT match as exact.
+			const a2Done = { ...makeAssistant("completed", "stop", 4), provider: "anthropic" };
 			const matchAfterCompleted = findBranchAnchorForHistory({
-				branchEntries: entries,
+				branchEntries: branchWith([u2, a2Done, u3, a3Aborted]),
 				priorMessages: [u1, a1, u2, a2Done, u3, a3Aborted],
 				toolMode: "agy-tools",
 				mountDigest: "m1",
@@ -917,15 +927,15 @@ describe("session coordination and resume edge cases", () => {
 			});
 			assert.equal(matchAfterCompleted.kind, "none");
 
-			// Delta ending with a user message (no failed assistant) -> must NOT match as exact.
-			const matchTrailingUser = findBranchAnchorForHistory({
-				branchEntries: entries,
-				priorMessages: [u1, a1, u2],
+			// agy's own turn that Pi did not finish -> agy's conversation; its database then tells whose prompts it has.
+			const matchOwnTurn = findBranchAnchorForHistory({
+				branchEntries: branchWith([u2, makeAssistant("", "toolUse", 4), tr2, a3Aborted]),
+				priorMessages: [u1, a1, u2, makeAssistant("", "toolUse", 4), tr2, a3Aborted],
 				toolMode: "agy-tools",
 				mountDigest: "m1",
 				config: cfg,
 			});
-			assert.equal(matchTrailingUser.kind, "none");
+			assert.equal(matchOwnTurn.kind, "exact");
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
@@ -948,7 +958,7 @@ describe("session coordination and resume edge cases", () => {
 			const broker = new AgyTurnMirrorBroker();
 			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
 			coordinator.setActiveContext(
-				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
+				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries, getEntries: () => entries } }),
 			);
 			const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({
 				name: t.name,
@@ -981,7 +991,7 @@ describe("session coordination and resume edge cases", () => {
 					[1, 15, 3],
 				]);
 				await firstProc.coordinator.persistTurnAnchor([u1, a1], piSessionId);
-				assert.equal(entries.length, 1);
+				assert.equal(anchorsIn(entries).length, 1);
 			} finally {
 				await firstProc.coordinator.dispose();
 			}
@@ -1014,7 +1024,7 @@ describe("session coordination and resume edge cases", () => {
 				await secondProc.coordinator.dispose();
 			}
 
-			// Case B: agy DID record a USER_INPUT step (step_type = 14) for the aborted turn -> RESUME_DIVERGED_REFUSED!
+			// Case B: agy has one more USER_INPUT step (step_type = 14) than this branch sent -> RESUME_DIVERGED_REFUSED!
 			const dbPath = path.join(
 				config.geminiDir,
 				config.appDataDirName,
@@ -1023,7 +1033,7 @@ describe("session coordination and resume edge cases", () => {
 			);
 			const db = new DatabaseSync(dbPath);
 			try {
-				db.exec("INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 4)");
+				db.exec("INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 14, 4)");
 			} finally {
 				db.close();
 			}
@@ -1438,7 +1448,8 @@ describe("session coordination and resume edge cases", () => {
 			geminiDir: path.join(root, ".gemini"),
 		};
 		const broker = new AgyTurnMirrorBroker();
-		const coordinator = new TurnCoordinator(createStubPi(), new AcpProcessManager(), broker, config);
+		const entries: { type: "custom"; customType: string; data: unknown }[] = [];
+		const coordinator = new TurnCoordinator(createStubPi({ onAppendEntry: (customType, data) => void entries.push({ type: "custom", customType, data }) }), new AcpProcessManager(), broker, config);
 		const mirrorTools = createAgyMirrorToolDefinitions(broker);
 		const tools = mirrorTools.map((t) => ({
 			name: t.name,
@@ -1447,7 +1458,7 @@ describe("session coordination and resume edge cases", () => {
 		}));
 		const piSessionId = "edge-t6-abort-tools";
 		coordinator.setActiveContext(
-			interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => [] } }),
+			interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
 		);
 
 		try {
@@ -1529,7 +1540,7 @@ describe("session coordination and resume edge cases", () => {
 			const broker = new AgyTurnMirrorBroker();
 			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
 			coordinator.setActiveContext(
-				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries } }),
+				interactiveContext(root, { sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries, getEntries: () => entries } }),
 			);
 			const mirrorTools = createAgyMirrorToolDefinitions(broker);
 			const tools = mirrorTools.map((t) => ({
@@ -1558,7 +1569,7 @@ describe("session coordination and resume edge cases", () => {
 					.result();
 				assert.equal(a1.stopReason, "stop", a1.errorMessage);
 				await proc1.coordinator.persistTurnAnchor([u1, a1], piSessionId);
-				assert.equal(entries.length, 1);
+				assert.equal(anchorsIn(entries).length, 1);
 
 				// Turn 2: runs a mirror tool, then agy hits a step_type=17 400 error.
 				u2 = makeUser("SQLITE_ERROR_AFTER_TOOL", 2);
@@ -1591,7 +1602,7 @@ describe("session coordination and resume edge cases", () => {
 
 				// Settled failed turn that reached agy writes a new anchor.
 				await proc1.coordinator.persistTurnAnchor([u1, a1, u2, errStep1, errTr1, a2Err], piSessionId);
-				assert.equal(entries.length, 2);
+				assert.equal(anchorsIn(entries).length, 2);
 
 				// A locally refused turn (never sent to agy) must NOT write a third anchor.
 				uRefused = makeUser("uncached auxiliary request", 4);
@@ -1608,7 +1619,7 @@ describe("session coordination and resume edge cases", () => {
 					[u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused],
 					piSessionId,
 				);
-				assert.equal(entries.length, 2, "locally refused turn must not advance the anchor");
+				assert.equal(anchorsIn(entries).length, 2, "locally refused turn must not advance the anchor");
 
 				// Quiet idle release can stop the agy worker now that Turn 2 is anchored.
 				const stopped = await proc1.coordinator.releaseIdleAgyProcesses({
@@ -1640,7 +1651,7 @@ describe("session coordination and resume edge cases", () => {
 					[u1, a1, u2, errStep1, errTr1, a2Err, uRefused, aRefused, u3, a3],
 					piSessionId,
 				);
-				assert.equal(entries.length, 3);
+				assert.equal(anchorsIn(entries).length, 3);
 
 				// Turn 4: runs a mirror tool, then user presses Esc (aborted) -> anchored after cancel settles.
 				const u4 = makeUser("SQLITE_STALL_AFTER_TOOL", 6);
@@ -1675,7 +1686,7 @@ describe("session coordination and resume edge cases", () => {
 				assert.equal(a4Aborted.stopReason, "aborted");
 				const historyAfter4 = [...historyBefore4, u4, abortStep1, abortTr1, a4Aborted];
 				await proc1.coordinator.persistTurnAnchor(historyAfter4, piSessionId);
-				assert.equal(entries.length, 4);
+				assert.equal(anchorsIn(entries).length, 4);
 
 				await proc1.coordinator.dispose();
 
@@ -1704,6 +1715,7 @@ describe("session coordination and resume edge cases", () => {
 				}
 
 				// Branching back to Turn 1 (before Turn 2 reached agy) must still refuse as diverged.
+				entries.splice(entries.indexOf(anchorsIn(entries)[0]) + 1);
 				fs.rmSync(mock.callsLog, { force: true });
 				const proc3 = startCoordinator();
 				try {

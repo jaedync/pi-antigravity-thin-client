@@ -15,11 +15,14 @@ import {
 	type ToolResultMessage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
+import { promptStep } from "./agy-prompt-step.ts";
+import { AGY_PROMPT_CUSTOM_TYPE, type AgyPromptMark, promptMark } from "../src/session/prompt-mark.ts";
 import { AGY_SESSION_ANCHOR_CUSTOM_TYPE } from "../src/session/checkpoint-sync.ts";
-import { computeTranscriptDigest } from "../src/session/reconcile.ts";
+import { trimNow } from "../src/session/pi-trim.ts";
+import { computeTranscriptDigest, extractVisibleMessages } from "../src/session/reconcile.ts";
 import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
 import {
 	AgyTurnMirrorBroker,
@@ -27,6 +30,9 @@ import {
 } from "../src/tools/agy-mirror-tools.ts";
 import { interactiveContext, interactiveToolContext } from "./human-input.ts";
 import { THIN_CLIENT_DISABLED } from "./thin-client-skip.ts";
+
+/** The anchors of turns; the first one is written before the first prompt. */
+const anchorsIn = <T extends { customType: string }>(entries: readonly T[]) => entries.filter((entry) => entry.customType === AGY_SESSION_ANCHOR_CUSTOM_TYPE).slice(1);
 
 /**
  * 生成一个纯 Node.js 标准库编写的跨平台模拟 `agy acp` 服务端脚本，
@@ -195,6 +201,10 @@ rl.on("line", async (line) => {
 
   if (msg.method === "session/resume") {
     const resumeSid = msg.params?.sessionId || "resumed-session";
+    if (fs.existsSync(path.join(mockRootDir, "resume-fails"))) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "503 service unavailable" } });
+      return;
+    }
     if (seedTemplateDbOnNew && !isModeA) {
       const dbPath = path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations", resumeSid + ".db");
       if (!fs.existsSync(dbPath)) {
@@ -1708,7 +1718,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			const first = await coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: [firstUser], tools }), { sessionId }).result();
 			assert.equal(first.stopReason, "stop");
 			await coordinator.persistTurnAnchor([firstUser, first], sessionId);
-			assert.equal(entries.length, 1);
+			assert.equal(anchorsIn(entries).length, 0, "one without a checkpoint does not replace the first one");
 			await coordinator.invalidatePiSession(sessionId);
 
 			const sent: string[] = [];
@@ -2281,10 +2291,13 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			geminiDir: path.join(tmpRoot, ".gemini"),
 		};
 		const broker = new AgyTurnMirrorBroker();
-		const coord = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), broker, cfg);
+		const pi = createStubPiApi();
+		const entries: { type: "custom"; customType: string; data: unknown }[] = [];
+		pi.appendEntry = (customType: string, data: unknown) => void entries.push({ type: "custom", customType, data });
+		const coord = new TurnCoordinator(pi, new AcpProcessManager(), broker, cfg);
 		coord.setSteeringModeReader(() => steeringMode);
 		const ctx = interactiveToolContext(tmpRoot);
-		coord.setActiveContext(ctx);
+		coord.setActiveContext({ ...ctx, sessionManager: { getSessionId: () => sessionId, getBranch: () => entries, getEntries: () => entries } } as never);
 		const mirrorTools = createAgyMirrorToolDefinitions(broker);
 		const tools = mirrorTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
 		const sessionId = `pi-sess-${label}`;
@@ -2303,6 +2316,8 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		assert.ok(call1);
 		const bashTool = mirrorTools.find((t) => t.name === "agy_bash");
 		assert.ok(bashTool);
+		/** Of each prompt, whether its mark tells that it went out before Pi's session had it. */
+		const earlyMarks = () => entries.flatMap(({ customType, data }) => (customType === AGY_PROMPT_CUSTOM_TYPE ? [(data as AgyPromptMark).early === true] : []));
 		const runToolCall = (call: ToolCall) => bashTool.execute(call.id, call.arguments, undefined, undefined, ctx);
 		const runTool = () => runToolCall(call1);
 		/** Pi's next step: the tool result and the user messages Pi delivers at this boundary. */
@@ -2326,7 +2341,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		};
-		return { coord, sessionId, readPrompts, runTool, runToolCall, nextStep, cleanup };
+		return { coord, sessionId, readPrompts, earlyMarks, runTool, runToolCall, nextStep, cleanup };
 	}
 
 	const within = <T,>(promise: Promise<T>, ms: number, what: string): Promise<T> =>
@@ -2377,6 +2392,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			const msg2 = await h.nextStep(toolRes.content, [steerMessage("EARLY_STEER_NOW"), steerMessage("STEER_NOW", 4)]);
 			assert.notEqual(msg2.stopReason, "error");
 			assert.deepEqual(h.readPrompts(), ["LONG_FG_TOOL", "EARLY_STEER_NOW", "STEER_NOW"]);
+			assert.deepEqual(h.earlyMarks(), [false, true, false]);
 		} finally {
 			await h.cleanup();
 		}
@@ -4753,7 +4769,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const broker = new AgyTurnMirrorBroker();
 			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
 			coordinator.setActiveContext(interactiveContext(root, {
-				sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries },
+				sessionManager: { getSessionId: () => piSessionId, getBranch: () => entries, getEntries: () => entries },
 			}));
 			const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
 			return { coordinator, tools };
@@ -4778,7 +4794,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 					db.exec("INSERT INTO steps (idx, step_type, status) VALUES (0, 14, 3), (1, 15, 3), (2, 132, 2)");
 				} finally { db.close(); }
 				await firstProcess.coordinator.persistTurnAnchor([firstUser, first], piSessionId);
-				assert.equal(entries.length, 1);
+				assert.equal(anchorsIn(entries).length, 1);
 			} finally {
 				await firstProcess.coordinator.dispose();
 			}
@@ -4816,6 +4832,406 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		assert.ok(!methodsAfterRestart.includes("session/load"), methodsAfterRestart.join(","));
 		assert.equal(sent.length, 1);
 		assert.deepEqual(promptOf(sent[0]), [{ type: "text", text: "FOLLOWUP_MSG:next question" }]);
+	});
+
+	/** A real Pi session on a mock agy. `show` is what a request keeps of the session's messages. */
+	function longSession(label: string, show: (message: Message) => boolean = () => true) {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), `pi-agy-thin-${label}-`));
+		const config = { ...DEFAULT_BRIDGE_CONFIG, agyBin: writeMockAgyExecutable(root, { seedTemplateDbOnNew: true }), geminiDir: path.join(root, ".gemini") };
+		const callsLog = path.join(root, "mock-calls.log");
+		const session = SessionManager.inMemory(root);
+		const id = session.getSessionId();
+		const seen = () => extractVisibleMessages(convertToLlm(session.buildSessionProjection().messages));
+		const start = () => {
+			const pi = createStubPiApi();
+			pi.appendEntry = (customType: string, data: unknown) => void session.appendCustomEntry(customType, data);
+			const broker = new AgyTurnMirrorBroker();
+			const coordinator = new TurnCoordinator(pi, new AcpProcessManager(), broker, config);
+			coordinator.setActiveContext(interactiveContext(root, { sessionManager: session }));
+			const tools = createAgyMirrorToolDefinitions(broker).map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+			return { coordinator, tools };
+		};
+		let running = start();
+		let agySessionId = "";
+		let steps = 0;
+		const dbFile = () => path.join(config.geminiDir, config.appDataDirName, "conversations", `${agySessionId}.db`);
+		/** agy writes a prompt that it got, and its reply. */
+		const agyGets = (...texts: string[]) => {
+			const db = new DatabaseSync(dbFile());
+			try { db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?), (?, 15, 3, NULL)").run(steps++, promptStep(...texts), steps++); } finally { db.close(); }
+		};
+		/** One prompt up to agy's reply: what went to agy and the ACP methods used. Pi's session has only the prompt. */
+		const send = async (content: string) => {
+			fs.rmSync(callsLog, { force: true });
+			session.appendMessage({ role: "user", content, timestamp: 1 });
+			const sent: unknown[] = [];
+			const reply = await running.coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: seen().filter(show), tools: running.tools }), { sessionId: id, onPayload: (payload) => { sent.push(payload); } }).result();
+			if (reply.stopReason !== "error") {
+				agySessionId ||= reply.responseId ?? "";
+				agyGets(...sent.flatMap((payload) => promptOf(payload) as { text: string }[]).map(({ text }) => text));
+			}
+			const methods = fs.existsSync(callsLog) ? fs.readFileSync(callsLog, "utf8").trim().split("\n").filter(Boolean).map(methodOf) : [];
+			return { reply, methods, prompts: sent.map(promptOf) };
+		};
+		const persist = () => running.coordinator.persistTurnAnchor(seen(), id);
+		const ask = async (content: string) => {
+			const turn = await send(content);
+			session.appendMessage(turn.reply);
+			await persist();
+			return turn;
+		};
+		return {
+			session, seen, send, ask, persist,
+			dbFile,
+			whileLocked: async <T>(run: () => Promise<T>): Promise<T> => {
+				const db = new DatabaseSync(dbFile());
+				db.exec("BEGIN EXCLUSIVE");
+				try { return await run(); } finally { db.exec("ROLLBACK"); db.close(); }
+			},
+			/** Until this is called again with false. */
+			failResume: (fails: boolean) => (fails ? fs.writeFileSync(path.join(root, "resume-fails"), "") : fs.rmSync(path.join(root, "resume-fails"))),
+			/** Nothing went out, and Pi tries the same request again. */
+			isTriedAgain: (turn: Awaited<ReturnType<typeof send>>) => {
+				assert.equal(isRetryableAssistantError(turn.reply), true, `${turn.reply.stopReason}: ${turn.reply.errorMessage}`);
+				assert.deepEqual(turn.prompts, []);
+				assert.ok(!turn.methods.includes("session/new"), turn.methods.join(","));
+			},
+			/** Another branch, another Pi session or another client prompts agy. */
+			othersPrompt: () => agyGets("of another one"),
+			agySessionId: () => agySessionId,
+			moveTo: (entryId: string) => { session.branch(entryId); running.coordinator.followTree(id); },
+			/** Pi's session after a step of agy: its tool call and the result. */
+			step: (reply: AssistantMessage) => {
+				const call = reply.content.find((part) => part.type === "toolCall") ?? { type: "toolCall" as const, id: "agy_1", name: "agy_run_command", arguments: {} };
+				session.appendMessage({ ...reply, stopReason: "toolUse", content: [call] });
+				session.appendMessage({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "output" }], isError: false, timestamp: 1 });
+			},
+			anchors: () => session.getEntries().filter((entry) => entry.type === "custom" && entry.customType === AGY_SESSION_ANCHOR_CUSTOM_TYPE).length,
+			restart: async () => { await running.coordinator.dispose(); running = start(); },
+			end: async () => { await running.coordinator.dispose(); fs.rmSync(root, { recursive: true, force: true }); },
+			/** The same agy session, without opening it again. */
+			goesOnLive: (turn: Awaited<ReturnType<typeof send>>, prompt: string) => {
+				assert.equal(turn.reply.responseId, agySessionId, turn.reply.errorMessage);
+				assert.deepEqual(turn.prompts, [[{ type: "text", text: prompt }]]);
+				for (const method of ["session/new", "session/resume", "session/load", "session/close"]) assert.ok(!turn.methods.includes(method), turn.methods.join(","));
+			},
+			reattaches: (turn: Awaited<ReturnType<typeof send>>, prompt: string) => {
+				assert.equal(turn.reply.responseId, agySessionId, turn.reply.errorMessage);
+				assert.deepEqual(turn.prompts, [[{ type: "text", text: prompt }]]);
+				assert.ok(turn.methods.includes("session/resume"), turn.methods.join(","));
+				assert.ok(!turn.methods.includes("session/new"), turn.methods.join(","));
+			},
+			isRefused: (turn: Awaited<ReturnType<typeof send>>, why: RegExp) => {
+				assert.equal(turn.reply.stopReason, "error");
+				assert.match(turn.reply.errorMessage ?? "", why);
+				assert.deepEqual(turn.prompts, []);
+			},
+		};
+	}
+
+	it("goes on in the same Antigravity conversation after Pi's copy was trimmed, in the same process and after a restart", async () => {
+		const t = longSession("trim");
+		const fill = async (name: string, like: AssistantMessage) => {
+			for (let i = 0; i < 300; i++) {
+				t.session.appendMessage({ role: "user", content: `${name} ${i}`, timestamp: 1 });
+				t.session.appendMessage({ ...like, content: [{ type: "text", text: `answer ${name} ${i}` }] });
+			}
+			await t.persist();
+		};
+		const trim = () => {
+			const long = t.seen().length;
+			const plan = trimNow(t.session.getBranch(), t.session.buildSessionProjection().entries);
+			assert.ok(plan);
+			t.session.appendCompaction(plan.summary, plan.firstKeptEntryId, 1, plan.details, true);
+			assert.ok(t.seen().length < long / 2, String(t.seen().length));
+		};
+		try {
+			const { reply } = await t.ask("FOLLOWUP_MSG:first");
+			await fill("question", reply);
+			trim();
+			t.goesOnLive(await t.ask("FOLLOWUP_MSG:after the trim"), "FOLLOWUP_MSG:after the trim");
+			await fill("more", reply);
+			trim();
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:after the restart"), "FOLLOWUP_MSG:after the restart");
+		} finally { await t.end(); }
+	});
+
+	it("goes on in the same Antigravity conversation when an extension leaves out old messages of its own, in the same process and after a restart", async () => {
+		// pi-extras does this with a usage warning that is out of date, Postbox with a message that came twice: the session has them, the requests do not.
+		const t = longSession("dropped", (message) => !(message.role === "user" && JSON.stringify(message.content).includes("left out")));
+		try {
+			t.session.appendCustomMessageEntry("usage-guard", "a warning, left out later", true);
+			await t.ask("FOLLOWUP_MSG:first");
+			t.goesOnLive(await t.ask("FOLLOWUP_MSG:live"), "FOLLOWUP_MSG:live");
+			t.session.appendCustomMessageEntry("postbox", "the first copy, left out later", true);
+			t.goesOnLive(await t.ask("FOLLOWUP_MSG:live again"), "FOLLOWUP_MSG:live again");
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:after the restart"), "FOLLOWUP_MSG:after the restart");
+		} finally { await t.end(); }
+	});
+
+	it("refuses to go on after an earlier prompt was edited, also when no request shows it any more", async () => {
+		const t = longSession("edited");
+		try {
+			const { reply } = await t.ask("FOLLOWUP_MSG:first");
+			const prompt = t.session.getEntries().find((entry) => entry.type === "message" && entry.message.role === "user");
+			assert.ok(prompt);
+			for (let i = 0; i < 300; i++) {
+				t.session.appendMessage({ role: "user", content: `question ${i}`, timestamp: 1 });
+				t.session.appendMessage({ ...reply, content: [{ type: "text", text: `answer ${i}` }] });
+			}
+			await t.persist();
+			const plan = trimNow(t.session.getBranch(), t.session.buildSessionProjection().entries);
+			assert.ok(plan);
+			t.session.appendCompaction(plan.summary, plan.firstKeptEntryId, 1, plan.details, true);
+			t.goesOnLive(await t.ask("FOLLOWUP_MSG:after the trim"), "FOLLOWUP_MSG:after the trim");
+			t.session.appendContextEdit(prompt.id, { content: "FOLLOWUP_MSG:edited" } as never);
+			assert.ok(!JSON.stringify(t.seen()).includes("FOLLOWUP_MSG:edited"));
+			t.isRefused(await t.send("FOLLOWUP_MSG:after the edit"), /refusing to replay earlier conversation/);
+			await t.restart();
+			t.isRefused(await t.send("FOLLOWUP_MSG:after the restart"), /refusing to replay earlier conversation/);
+		} finally { await t.end(); }
+	});
+
+	it("sends what an extension added right after the reply, with the next prompt", async () => {
+		const t = longSession("late-message");
+		try {
+			const first = await t.send("FOLLOWUP_MSG:first");
+			t.session.appendMessage(first.reply);
+			t.session.appendCustomMessageEntry("chat", "added at the end of the turn", true);
+			await t.persist();
+			for (const restart of [false, true]) {
+				if (restart) await t.restart();
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.equal(next.reply.stopReason, "stop", next.reply.errorMessage);
+				assert.deepEqual(next.prompts, [[{ type: "text", text: "added at the end of the turn" }, { type: "text", text: "FOLLOWUP_MSG:next" }]]);
+				t.session.appendCustomMessageEntry("chat", "added at the end of the turn", true);
+			}
+		} finally { await t.end(); }
+	});
+
+	it("goes on when Pi left out a failed attempt and tried again, live and after a restart", async () => {
+		const t = longSession("retry");
+		const fail = (reply: AssistantMessage) => t.session.appendContextEdit(t.session.appendMessage({ ...reply, stopReason: "error", errorMessage: "503 overloaded" }), null);
+		try {
+			const { reply } = await t.ask("FOLLOWUP_MSG:first");
+			t.session.appendMessage({ role: "user", content: "FOLLOWUP_MSG:did not get out", timestamp: 1 });
+			fail(reply);
+			const live = await t.send("FOLLOWUP_MSG:live");
+			assert.deepEqual(live.prompts, [[{ type: "text", text: "FOLLOWUP_MSG:did not get out" }, { type: "text", text: "FOLLOWUP_MSG:live" }]]);
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:after the restart"), "FOLLOWUP_MSG:after the restart");
+		} finally { await t.end(); }
+	});
+
+	it("goes on after Pi was killed in the middle of a turn, but not from another branch or an earlier message", async () => {
+		const t = longSession("killed");
+		const last = () => t.session.getLeafId() ?? "";
+		try {
+			const first = await t.ask("FOLLOWUP_MSG:first");
+			const afterFirst = last();
+			await t.send("FOLLOWUP_MSG:this turn never ends");
+			t.step(first.reply);
+			const cutOff = last();
+			await t.restart();
+			t.moveTo(afterFirst);
+			t.isRefused(await t.ask("FOLLOWUP_MSG:from the earlier message"), /got further prompts after it/);
+			t.moveTo(cutOff);
+			t.reattaches(await t.ask("FOLLOWUP_MSG:go on"), "FOLLOWUP_MSG:go on");
+			t.goesOnLive(await t.ask("FOLLOWUP_MSG:and on"), "FOLLOWUP_MSG:and on");
+		} finally { await t.end(); }
+	});
+
+	it("does not go on live from an earlier message after a turn that has no anchor", async () => {
+		const t = longSession("no-anchor");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			const afterFirst = t.session.getLeafId() ?? "";
+			const cutOff = await t.send("FOLLOWUP_MSG:its anchor could not be written");
+			t.session.appendMessage(cutOff.reply);
+			t.moveTo(afterFirst);
+			t.isRefused(await t.ask("FOLLOWUP_MSG:from the earlier message"), /got further prompts after it/);
+		} finally { await t.end(); }
+	});
+
+	it("does not send a message again that agy had before Pi was killed", async () => {
+		const t = longSession("killed-early");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			await t.send("FOLLOWUP_MSG:cut off before the first step");
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:go on"), "FOLLOWUP_MSG:go on");
+		} finally { await t.end(); }
+	});
+
+	it("refuses when another Pi session prompted agy, also with a message that waits", async () => {
+		const t = longSession("fork");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			t.othersPrompt();
+			await t.restart();
+			t.session.appendCustomMessageEntry("chat", "waits", true);
+			t.isRefused(await t.ask("FOLLOWUP_MSG:back in the first session"), /got further prompts after it/);
+		} finally { await t.end(); }
+	});
+
+	it("goes on after a kill also from an anchor of an older version", async () => {
+		const t = longSession("legacy");
+		try {
+			const first = await t.ask("FOLLOWUP_MSG:first");
+			for (const entry of t.session.getEntries()) {
+				if (entry.type === "custom" && entry.customType === AGY_SESSION_ANCHOR_CUSTOM_TYPE) delete (entry.data as { id?: string }).id;
+			}
+			await t.restart();
+			t.reattaches(await t.send("FOLLOWUP_MSG:this turn never ends"), "FOLLOWUP_MSG:this turn never ends");
+			t.step(first.reply);
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:go on"), "FOLLOWUP_MSG:go on");
+		} finally { await t.end(); }
+	});
+
+	it("goes on after Pi was killed in the first turn of a session, before and after its first step", async () => {
+		for (const steps of [0, 1, 2]) {
+			const t = longSession(`first-turn-${steps}`);
+			try {
+				const { reply } = await t.send("FOLLOWUP_MSG:this turn never ends");
+				for (let i = 0; i < steps; i++) t.step(reply);
+				await t.restart();
+				t.reattaches(await t.ask("FOLLOWUP_MSG:go on"), "FOLLOWUP_MSG:go on");
+			} finally { await t.end(); }
+		}
+	});
+
+	it("goes on after agy's database was locked at the end of a turn", async () => {
+		const t = longSession("locked-anchor");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			t.session.appendMessage((await t.send("FOLLOWUP_MSG:second")).reply);
+			await t.whileLocked(t.persist);
+			t.goesOnLive(await t.send("FOLLOWUP_MSG:live"), "FOLLOWUP_MSG:live");
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:after the restart"), "FOLLOWUP_MSG:after the restart");
+		} finally { await t.end(); }
+	});
+
+	it("tries again while agy's database is locked, live and after a restart, and sends nothing blind", async () => {
+		for (const restart of [false, true]) {
+			const t = longSession(`locked-${restart}`);
+			try {
+				await t.ask("FOLLOWUP_MSG:first");
+				if (restart) await t.restart();
+				t.isTriedAgain(await t.whileLocked(() => t.send("FOLLOWUP_MSG:next")));
+				const next = await t.ask("FOLLOWUP_MSG:and on");
+				assert.deepEqual(next.prompts, [["next", "and on"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))], next.reply.errorMessage);
+				assert.equal(next.reply.responseId, t.agySessionId());
+				t.othersPrompt();
+				if (restart) await t.restart();
+				t.isTriedAgain(await t.whileLocked(() => t.send("FOLLOWUP_MSG:last")));
+				t.isRefused(await t.send("FOLLOWUP_MSG:last"), /got further prompts after it/);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("goes on after a message that starts with a byte-order mark", async () => {
+		const t = longSession("bom");
+		try {
+			await t.send("\uFEFFFOLLOWUP_MSG:this turn never ends");
+			await t.restart();
+			t.reattaches(await t.ask("FOLLOWUP_MSG:go on"), "FOLLOWUP_MSG:go on");
+		} finally { await t.end(); }
+	});
+
+	it("opens no new conversation for messages that agy may have, also when it cannot open the old one", async () => {
+		for (const turns of [0, 1]) {
+			const t = longSession(`resume-fails-${turns}`);
+			try {
+				if (turns) await t.ask("FOLLOWUP_MSG:first");
+				await t.send("FOLLOWUP_MSG:this turn never ends");
+				await t.restart();
+				t.failResume(true);
+				t.isTriedAgain(await t.send("FOLLOWUP_MSG:go on"));
+				t.failResume(false);
+				const next = await t.ask("FOLLOWUP_MSG:and on");
+				assert.equal(next.reply.responseId, t.agySessionId(), next.reply.errorMessage);
+				assert.deepEqual(next.prompts, [["go on", "and on"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("opens no new conversation for messages that agy may have, when the old one is gone", async () => {
+		for (const turns of [0, 1]) {
+			const t = longSession(`gone-${turns}`);
+			try {
+				if (turns) await t.ask("FOLLOWUP_MSG:first");
+				await t.send("FOLLOWUP_MSG:this turn never ends");
+				await t.restart();
+				fs.rmSync(t.dbFile());
+				t.isRefused(await t.send("FOLLOWUP_MSG:go on"), /refusing to replay earlier conversation/);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("does not go on live after another Pi session or client prompted agy", async () => {
+		const t = longSession("two-writers");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			t.othersPrompt();
+			t.isRefused(await t.ask("FOLLOWUP_MSG:next"), /got further prompts after it/);
+		} finally { await t.end(); }
+	});
+
+	it("does not take a prompt of a fork for its own that did not get out", async () => {
+		const t = longSession("unsent-mark");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			t.session.appendMessage({ role: "user", content: "FOLLOWUP_MSG:did not get out", timestamp: 1 });
+			t.session.appendCustomEntry(AGY_PROMPT_CUSTOM_TYPE, promptMark(t.agySessionId(), [{ type: "text", text: "FOLLOWUP_MSG:did not get out" }], 1, false));
+			t.othersPrompt();
+			await t.restart();
+			t.isRefused(await t.ask("FOLLOWUP_MSG:next"), /got further prompts after it/);
+		} finally { await t.end(); }
+	});
+
+	it("does not send a prompt again that agy had before its reply failed, once the user goes on", async () => {
+		for (const restart of [false, true]) {
+			const t = longSession(`failed-${restart}`);
+			try {
+				const { reply } = await t.ask("FOLLOWUP_MSG:first");
+				await t.send("FOLLOWUP_MSG:fails");
+				const failed = t.session.appendMessage({ ...reply, stopReason: "error", errorMessage: "503 overloaded" });
+				await t.persist();
+				t.session.appendContextEdit(failed, null);
+				if (restart) await t.restart();
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.deepEqual(next.prompts, [[{ type: "text", text: "FOLLOWUP_MSG:next" }]], next.reply.errorMessage);
+			} finally { await t.end(); }
+		}
+	});
+
+
+	it("follows the user in the session tree, also to a branch with the same text", async () => {
+		const t = longSession("tree");
+		try {
+			t.session.appendCustomMessageEntry("chat", "before the branches", true);
+			const root = t.session.getLeafId() ?? "";
+			const first = await t.ask("FOLLOWUP_MSG:first");
+			const agys = t.session.getLeafId() ?? "";
+			t.moveTo(root);
+			t.moveTo(agys);
+			t.goesOnLive(await t.ask("FOLLOWUP_MSG:there and back"), "FOLLOWUP_MSG:there and back");
+			const newest = t.session.getLeafId() ?? "";
+
+			t.moveTo(root);
+			for (const [content, reply] of [["FOLLOWUP_MSG:first", first.reply], ["FOLLOWUP_MSG:there and back", first.reply]] as const) {
+				t.session.appendMessage({ role: "user", content, timestamp: 1 });
+				t.session.appendMessage({ ...reply, provider: "anthropic", content: [{ type: "text", text: content }] });
+			}
+			t.isRefused(await t.ask("FOLLOWUP_MSG:on a copy by another model"), /refusing to replay earlier conversation/);
+
+			t.moveTo(newest);
+			t.reattaches(await t.ask("FOLLOWUP_MSG:back again"), "FOLLOWUP_MSG:back again");
+		} finally { await t.end(); }
 	});
 
 	it("reattaches after turns Antigravity took on its own and after its background step finished", async () => {

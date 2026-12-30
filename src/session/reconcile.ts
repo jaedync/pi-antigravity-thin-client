@@ -301,6 +301,9 @@ function getCanonicalMessageLine(msg: UserMessage | AssistantMessage | ToolResul
 	return { line, lineDigest };
 }
 
+/** Fork: the digest of one message, without timestamps and usage. */
+export const messageDigest = (message: UserMessage | AssistantMessage | ToolResultMessage): string => getCanonicalMessageLine(message).lineDigest;
+
 /**
  * 计算有序可见消息列表的确定性 SHA-256 摘要（忽略时间戳与统计噪音）。
  */

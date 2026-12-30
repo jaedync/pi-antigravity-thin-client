@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type BridgeConfig, resolveAgyConversationsDir } from "../config.ts";
-import type { SqliteDbCheckpoint } from "./checkpoint-sync.ts";
+import { parseRawProtobufFields, type SqliteDbCheckpoint } from "./checkpoint-sync.ts";
+import type { AgyPrompt } from "./prompt-mark.ts";
 import { openSqliteReadOnly } from "./sqlite-read-only.ts";
 
 /**
@@ -49,11 +50,40 @@ export async function checkAgyConversationSinceAnchor(
 	return prompts > 0 ? "prompted" : "continued";
 }
 
+/** The text blocks of a prompt: `CortexStep` field 19 (user input), field 3 (items), field 1 (text). */
+function textsOfPrompt(payload: Uint8Array | null): string[] {
+	const inside = (messages: Uint8Array[], field: number) => messages.flatMap(parseRawProtobufFields).flatMap((part) => (part.field === field && part.sub ? [part.sub] : []));
+	return inside(inside(inside(payload ? [payload] : [], 19), 3), 1).map((text) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(text));
+}
+
+/** The text has "timeout", so Pi tries the request again. */
+const DATABASE_LOCKED = "Nothing was sent: timeout, Antigravity's conversation database is locked.";
+
+/** Whether agy's conversation has a step. Undefined when it is not there; throws while its database is locked. */
+export async function hasSteps(config: BridgeConfig, agySessionId: string): Promise<boolean | undefined> {
+	return readSteps(config, agySessionId, (db) => db.prepare("SELECT 1 FROM steps LIMIT 1").get() !== undefined, DATABASE_LOCKED);
+}
+
+/** The prompts that agy got from step `fromStep` on, oldest first. Throws while its database is locked. */
+export async function readPromptsSince(config: BridgeConfig, agySessionId: string, fromStep: number): Promise<AgyPrompt[] | undefined> {
+	return readSteps(config, agySessionId, (db) =>
+		db.prepare("SELECT idx, step_payload AS payload FROM steps WHERE idx >= ? AND step_type = ? ORDER BY idx").all(fromStep, USER_INPUT_STEP_TYPE)
+			.map(({ idx, payload }) => ({ step: Number(idx), texts: textsOfPrompt(payload instanceof Uint8Array ? payload : null) })), DATABASE_LOCKED);
+}
+
 export async function countUserInputStepsSince(
 	config: BridgeConfig,
 	agySessionId: string,
 	fromStep: number,
 ): Promise<number | undefined> {
+	return readSteps(config, agySessionId, (db) => {
+		const prompts = db.prepare("SELECT COUNT(*) AS prompts FROM steps WHERE idx >= ? AND step_type = ?").get(fromStep, USER_INPUT_STEP_TYPE)?.prompts;
+		return typeof prompts === "number" ? prompts : undefined;
+	});
+}
+
+/** Undefined when agy's database is not there or cannot be read. `whenLocked` is the error to throw when only a lock is in the way. */
+async function readSteps<T>(config: BridgeConfig, agySessionId: string, read: (db: import("node:sqlite").DatabaseSync) => T, whenLocked?: string): Promise<T | undefined> {
 	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
 	if (!fs.existsSync(dbPath)) return undefined;
 	let sqlite: typeof import("node:sqlite");
@@ -65,12 +95,9 @@ export async function countUserInputStepsSince(
 	let db: import("node:sqlite").DatabaseSync | undefined;
 	try {
 		db = openSqliteReadOnly(sqlite, dbPath, 1_500);
-		const row = db
-			.prepare("SELECT COUNT(*) AS prompts FROM steps WHERE idx >= ? AND step_type = ?")
-			.get(fromStep, USER_INPUT_STEP_TYPE);
-		const prompts = row?.prompts;
-		return typeof prompts === "number" ? prompts : undefined;
-	} catch {
+		return read(db);
+	} catch (error) {
+		if (whenLocked && /locked|busy/i.test(String(error))) throw new Error(whenLocked, { cause: error });
 		return undefined;
 	} finally {
 		try {

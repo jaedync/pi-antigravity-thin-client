@@ -41,6 +41,8 @@ import {
 import { AUTONOMOUS_ENTRY_TYPE, isAutonomousEntryData } from "../src/ui/background-activity.ts";
 import { registerAntigravityCommands } from "../src/ui/commands.ts";
 
+const autonomousIn = (harness: { appendedEntries: { customType: string; data: unknown }[] }) => harness.appendedEntries.filter((entry) => entry.customType === AUTONOMOUS_ENTRY_TYPE);
+
 type CommandOptions = Omit<RegisteredCommand, "name" | "sourceInfo">;
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -597,7 +599,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			// An autonomous turn finishing later in session 1 must never bleed into session 2.
 			appendFinishedAutonomousTurn(transcriptFile, agyId1, 4, "Finished in old session");
 			t.mock.timers.tick(1_200);
-			assert.equal(harness.appendedEntries.length, 0, "no autonomous entry appended after watcher stopped");
+			assert.equal(autonomousIn(harness).length, 0, "no autonomous entry appended after watcher stopped");
 		} finally {
 			background.stop();
 			await coordinator.dispose();
@@ -743,7 +745,7 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			appendFinishedAutonomousTurn(transcriptFile, agyId1, 4, "Should not bleed into pi-rec-2");
 			t.mock.timers.tick(1_200);
 			assert.equal(
-				harness.appendedEntries.length,
+				autonomousIn(harness).length,
 				0,
 				"old session autonomous turn must never be appended into newly switched Pi session",
 			);
@@ -752,11 +754,11 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 			coordinator.setActiveContext(session1.ctx);
 			appendFinishedAutonomousTurn(transcriptFile, agyId1, 6, "Recorded for pi-rec-1");
 			t.mock.timers.tick(1_200);
-			assert.equal(harness.appendedEntries.length, 1);
-			assert.equal(harness.appendedEntries[0].customType, AUTONOMOUS_ENTRY_TYPE);
-			assert.ok(isAutonomousEntryData(harness.appendedEntries[0].data));
-			assert.equal(harness.appendedEntries[0].data.agySessionId, agyId1);
-			assert.equal(harness.appendedEntries[0].data.text, "Recorded for pi-rec-1");
+			assert.equal(autonomousIn(harness).length, 1);
+			const [recorded] = autonomousIn(harness);
+			assert.ok(isAutonomousEntryData(recorded.data));
+			assert.equal(recorded.data.agySessionId, agyId1);
+			assert.equal(recorded.data.text, "Recorded for pi-rec-1");
 		} finally {
 			background.stop();
 			await coordinator.dispose();
@@ -1027,7 +1029,7 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 				{
 					message: assistant,
 					outcome: "completed",
-					context: { llmMessages: [msg, assistant] },
+					context: { llmMessages: [msg, assistant], contextEntries: [] },
 				},
 				ctx,
 			);
@@ -1038,7 +1040,13 @@ describe("extension lifecycle hooks (src/index.ts)", () => {
 			// Session 1: start, run turn with out-of-turn live update, verify before_agent_start clears live activity.
 			const s1 = createUiContext({ cwd: root, piSessionId: "pi-ext-1" });
 			await harness.emit("session_start", {}, s1.ctx);
-			await runProviderTurn(s1.ctx, "pi-ext-1", "first turn emit-out-of-turn");
+			const agys = await runProviderTurn(s1.ctx, "pi-ext-1", "first turn emit-out-of-turn");
+			const anchors = () => harness.appendedEntries.filter((entry) => entry.customType === AGY_SESSION_ANCHOR_CUSTOM_TYPE).length;
+			assert.equal(anchors(), 2, "before the first prompt and after the reply");
+			// The user chose Antigravity again while another model still answered.
+			const others = { ...agys, provider: "anthropic" };
+			await harness.emit("turn_end", { message: others, outcome: "completed", context: { llmMessages: [others], contextEntries: [] } }, s1.ctx);
+			assert.equal(anchors(), 2, "a reply of another model gets no anchor");
 
 			const firstPromptCall = readCallsLog(callsLog).find((c) => c.method === "session/prompt");
 			assert.ok(firstPromptCall?.sessionId, "first turn opened agy session");

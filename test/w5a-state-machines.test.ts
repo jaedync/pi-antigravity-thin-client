@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import { normalizeContext, type Model, type UserMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
@@ -582,6 +582,7 @@ function createMinimalCtx(
 		hasUI?: boolean;
 		provider?: string;
 		selectAnswer?: string | undefined;
+		branch?: SessionEntry[];
 	} = {},
 ): {
 	ctx: ExtensionContext;
@@ -611,7 +612,7 @@ function createMinimalCtx(
 		sessionManager: {
 			getSessionId: () => options.sessionId ?? "pi-w5a-1",
 			getEntries: () => [],
-			getBranch: () => [],
+			getBranch: () => options.branch ?? [],
 		},
 		ui: {
 			setStatus: (key: string, text: string | undefined) => {
@@ -1081,9 +1082,10 @@ rl.on("line", (line) => {
 			const broker = new AgyTurnMirrorBroker();
 			const isExtApi = (v: object): v is ExtensionAPI =>
 				"getAllTools" in v && "appendEntry" in v && "getSessionName" in v;
+			const branch: SessionEntry[] = [];
 			const piStub = {
 				getAllTools: () => [],
-				appendEntry: () => {},
+				appendEntry: (customType: string, data: unknown) => void branch.push({ type: "custom", customType, data, id: String(branch.length), parentId: null, timestamp: "" }),
 				getSessionName: () => undefined,
 				setSessionName: () => {},
 				events: { emit: () => {}, on: () => () => {} },
@@ -1095,7 +1097,7 @@ rl.on("line", (line) => {
 			};
 			const coordinator = new TurnCoordinator(piStub, pm, broker, cfg);
 			const tools = createAgyMirrorToolDefinitions(broker, () => {});
-			const { ctx } = createMinimalCtx(tmpDir, { sessionId: "pi-a11", hasUI: false });
+			const { ctx } = createMinimalCtx(tmpDir, { sessionId: "pi-a11", hasUI: false, branch });
 			coordinator.setActiveContext(ctx);
 			const model: Model<"antigravity-acp"> = {
 				id: "gemini-4-neon",

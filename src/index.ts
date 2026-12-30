@@ -44,6 +44,8 @@ import {
 } from "./config.ts";
 import { discoverAgySkillDirectoriesForPi } from "./session/customization-mounter.ts";
 import { IdleAgyReleaser } from "./session/idle-release.ts";
+import { trimDetails } from "./session/branch-anchor.ts";
+import { trimNow, trimWhenLong } from "./session/pi-trim.ts";
 import { extractVisibleMessages } from "./session/reconcile.ts";
 import { TurnCoordinator } from "./session/turn-coordinator.ts";
 import {
@@ -514,8 +516,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		return { action: "continue" };
 	});
 
-	pi.on("turn_end", async (event: TurnEndEvent, ctx) => {
-		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
+	async function anchorTurn(event: TurnEndEvent, ctx: ExtensionContext): Promise<void> {
 		background.sync(ctx);
 		const stopReason = event.message.role === "assistant" ? event.message.stopReason : undefined;
 		if (stopReason === "toolUse") {
@@ -540,6 +541,15 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		const visible = extractVisibleMessages(event.context.llmMessages);
 		await coordinator.persistTurnAnchor(visible, ctx.sessionManager.getSessionId());
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
+	}
+
+	pi.on("turn_end", async (event: TurnEndEvent, ctx) => {
+		// The user can choose another model while a reply comes in.
+		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID || (event.message.role === "assistant" && event.message.provider !== ANTIGRAVITY_PROVIDER_ID)) return;
+		await anchorTurn(event, ctx);
+		// Fork: a session that runs for days stays fast (pi-trim.ts).
+		const trim = trimWhenLong(ctx.sessionManager.getBranch(), event.context.contextEntries);
+		return trim && { entries: [...event.entries, trim] };
 	});
 
 	pi.on("agent_end", (event, ctx) => {
@@ -549,9 +559,19 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
 
-	pi.on("agent_settled", (_event, ctx) => restartWake.agentSettled(ctx));
+	pi.on("agent_settled", (_event, ctx) => {
+		restartWake.agentSettled(ctx);
+	});
 
-	pi.on("session_compact", async (_event, ctx) => {
+	pi.on("session_before_compact", (event, ctx) => {
+		// Fork: Antigravity writes no summaries for Pi (thin-client-policy.ts), so `/compact` cuts Pi's copy (pi-trim.ts).
+		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return undefined;
+		const trim = trimNow(ctx.sessionManager.getBranch(), ctx.sessionManager.buildSessionProjection().entries);
+		return trim && { compaction: { ...trim, tokensBefore: event.preparation.tokensBefore } };
+	});
+
+	pi.on("session_compact", async (event, ctx) => {
+		if (trimDetails(event.compactionEntry)) return;
 		// 上下文压缩完成后关闭旧 ACP 会话，使下一轮请求自动携带压缩摘要开启轻装新会话
 		background.stop();
 		await coordinator.invalidatePiSession(ctx.sessionManager.getSessionId());
@@ -560,6 +580,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", (_event, ctx) => {
 		coordinator.setActiveContext(ctx);
+		coordinator.followTree(ctx.sessionManager.getSessionId());
 		background.sync(ctx);
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
