@@ -2371,7 +2371,9 @@ export class TurnCoordinator {
 			const at = branchAnchor(branch);
 			if (at?.anchor.id !== ledger.anchorId) return undefined;
 			// This agy process has had the conversation all along, so it also goes on without a database.
-			const unsent = await unsentMessages(trailingUserMessages(visibleMessages), branch, at, async (step) => (await readPromptsSince(this.currentConfig, ledger.agySessionId, step)) ?? []);
+			const unsent = (await hasSteps(this.currentConfig, ledger.agySessionId)) === undefined
+				? trailingUserMessages(visibleMessages)
+				: await unsentMessages(visibleMessages, branch, at, (step) => readPromptsSince(this.currentConfig, ledger.agySessionId, step));
 			if (!unsent) return undefined;
 			ledger.movedInTree = false;
 			const blocks = convertUserMessagesToPromptBlocks(unsent);
@@ -3555,7 +3557,7 @@ export class TurnCoordinator {
 					} else {
 						// Fork: when Pi was killed in the middle of a turn, the prompts are of this branch.
 						const at = branchAnchor(branchEntries);
-						const left = at?.anchor === anchor ? await unsentMessages(pendingUserMessages, branchEntries, at, (step) => readPromptsSince(this.currentConfig, anchor.agySessionId, step)) : undefined;
+						const left = at?.anchor === anchor ? await unsentMessages(params.visibleMessages, branchEntries, at, (step) => readPromptsSince(this.currentConfig, anchor.agySessionId, step)) : undefined;
 						if (left) {
 							unsent = left;
 						} else if (since === "prompted") {

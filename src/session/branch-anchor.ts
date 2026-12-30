@@ -1,5 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ANTIGRAVITY_PROVIDER_ID } from "../catalog/model-discovery.ts";
+import { isFailedReply } from "../thin-client-policy.ts";
 import { AGY_SESSION_ANCHOR_CUSTOM_TYPE, type AgySessionAnchor } from "./checkpoint-sync.ts";
 
 /**
@@ -37,7 +38,7 @@ export function trimDetails(entry: SessionEntry | undefined): TrimDetails | unde
 
 type MessageEntry = Extract<SessionEntry, { type: "message" }>;
 
-const hasFailed = ({ message }: MessageEntry): boolean => message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted");
+const hasFailed = ({ message }: MessageEntry): boolean => isFailedReply(message);
 
 /** A failed turn never reached agy, or agy keeps what it did in it. */
 const isAgysOrFailed = (entry: MessageEntry): boolean => entry.message.role !== "assistant" || entry.message.provider === ANTIGRAVITY_PROVIDER_ID || hasFailed(entry);

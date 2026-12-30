@@ -5133,6 +5133,27 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		}
 	});
 
+	it("sends a message with the next one when its turn failed before agy got it, live and after a restart", async () => {
+		for (const restart of [false, true]) {
+			const t = longSession(`gave-up-${restart}`);
+			try {
+				await t.ask("FOLLOWUP_MSG:first");
+				const failed = await t.whileLocked(() => t.send("FOLLOWUP_MSG:did not get out"));
+				t.isTriedAgain(failed);
+				t.session.appendMessage(failed.reply); // Pi gave up, so it leaves the reply in.
+				await t.persist();
+				if (restart) await t.restart();
+				const next = await t.send("FOLLOWUP_MSG:next");
+				assert.deepEqual(next.prompts, [["did not get out", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
+				t.session.appendMessage({ ...next.reply, stopReason: "aborted" });
+				await t.persist();
+				if (restart) await t.restart();
+				const last = await t.ask("FOLLOWUP_MSG:last");
+				assert.deepEqual(last.prompts, [[{ type: "text", text: "FOLLOWUP_MSG:last" }]]);
+			} finally { await t.end(); }
+		}
+	});
+
 	it("goes on after a message that starts with a byte-order mark", async () => {
 		const t = longSession("bom");
 		try {

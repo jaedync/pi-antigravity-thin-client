@@ -51,6 +51,10 @@ export const AUXILIARY_REFUSED =
 export const NO_NEW_PROMPT_REFUSED =
 	"refusing a request without a new prompt. Send a message to continue.";
 
+/** A reply that gives no answer: it failed, or the user stopped it. */
+export const isFailedReply = (message: { role: string; stopReason?: string }): boolean =>
+	message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted");
+
 /** User messages after the last assistant message or tool result: the new prompt. */
 export function trailingUserMessages(
 	messages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import type { UserMessage } from "@earendil-works/pi-ai";
+import type { Message, UserMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AcpPromptBlock } from "../acp/protocol.ts";
+import { isFailedReply, trailingUserMessages } from "../thin-client-policy.ts";
 import type { BranchAnchor } from "./branch-anchor.ts";
 import { convertUserMessagesToPromptBlocks } from "./reconcile.ts";
 
@@ -29,6 +30,8 @@ export interface AgyPrompt {
 	readonly texts: readonly string[];
 }
 
+type VisibleMessage = Exclude<Message, { role: "system" }>;
+
 const IMAGE = "image:";
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 16);
 const digests = (blocks: readonly AcpPromptBlock[]): string[] => blocks.map((block) => (block.type === "text" ? hash(block.text) : IMAGE + hash(JSON.stringify(block))));
@@ -50,13 +53,13 @@ function userContentOf(entry: SessionEntry): UserMessage["content"] | undefined 
 
 /**
  * What the branch tells about the prompts to agy, with places in the branch: the
- * marks after the anchor, the open marks (no reply follows them), and the user
- * messages after that reply.
+ * marks after the anchor, the open marks (no reply answers them), and the user
+ * messages after the last answer.
  */
 function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAnchor) {
 	// Pi leaves out a failed reply before it tries again, and an extension a message of its own.
 	const leftOut = new Set(branch.flatMap((entry) => (entry.type === "context_edit" && entry.replacement === null ? [entry.targetId] : [])));
-	const reply = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant" && !leftOut.has(entry.id));
+	const reply = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant" && !isFailedReply(entry.message) && !leftOut.has(entry.id));
 	const marks = branch.flatMap((entry, place) => {
 		const mark = place > reply || place >= branch.length - since.length ? markOf(entry, anchor.agySessionId) : undefined;
 		return mark ? [{ ...mark, place, open: place > reply }] : [];
@@ -65,22 +68,27 @@ function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAn
 		const content = place > reply && !leftOut.has(entry.id) ? userContentOf(entry) : undefined;
 		return content === undefined ? [] : [{ place, blocks: digestsOf(content) }];
 	});
-	return { marks, messages };
+	// Nothing tells whether agy has a message from before the first mark: an older version, which wrote none, sent it.
+	const firstAt = branch.findIndex((entry) => markOf(entry, anchor.agySessionId));
+	const first = firstAt === -1 ? undefined : markOf(branch[firstAt]!, anchor.agySessionId);
+	const isRecorded = (message: (typeof messages)[number] | undefined): boolean =>
+		message !== undefined && first !== undefined && (message.place > firstAt || first.blocks.join().includes(message.blocks));
+	return { marks, messages, isRecorded };
 }
 
 /**
- * The messages of `pending`, the user messages at the end of a request, that agy does
- * not have yet. `readPrompts` gives what agy's database has from a step on, oldest
- * first. When agy has all of them, Pi tries the same request again. Undefined when
- * agy got a prompt after the anchor that is not of this branch, or it cannot be read.
+ * The user messages of a request that agy does not have yet: of those after the last
+ * reply that did not fail. When agy has all of them, Pi tries the newest prompt again.
+ * `readPrompts` gives what agy's database has from a step on, oldest first. Undefined
+ * when agy got a prompt after the anchor that is not of this branch, or it cannot be read.
  */
 export async function unsentMessages(
-	pending: readonly UserMessage[],
+	request: readonly VisibleMessage[],
 	branch: readonly SessionEntry[],
 	at: BranchAnchor,
 	readPrompts: (fromStep: number) => Promise<readonly AgyPrompt[] | undefined>,
 ): Promise<readonly UserMessage[] | undefined> {
-	const { marks, messages } = readBranch(branch, at);
+	const { marks, messages, isRecorded } = readBranch(branch, at);
 	const anchored = at.anchor.dbCheckpoint?.steps ?? Number.MAX_SAFE_INTEGER;
 	const prompts = await readPrompts(Math.min(anchored, ...marks.flatMap(({ open, afterStep }) => (open ? [afterStep + 1] : []))));
 	if (!prompts) return undefined;
@@ -94,13 +102,17 @@ export async function unsentMessages(
 		marks.length = found;
 	}
 	const steers = arrived.flatMap((mark) => (mark.early ? [messages.find(({ place, blocks }) => place > mark.place && blocks === mark.blocks.join())] : []));
+	const answered = request.findLastIndex((message) => message.role !== "user" && !isFailedReply(message));
+	const pending = request.slice(answered + 1).filter((message) => message.role === "user");
+	const trailing = trailingUserMessages(request);
 	const unsent = pending.toReversed().filter((message) => {
 		const blocks = digestsOf(message.content);
 		// None when an extension shows a message in other words than the session has.
 		const same = messages.findLastIndex((one) => one.blocks === blocks);
 		const one = same === -1 ? undefined : messages.splice(same, 1)[0];
 		const cameEarly = one !== undefined && steers.includes(one);
+		if (!trailing.includes(message) && !isRecorded(one)) return false;
 		return !cameEarly && !arrived.some((mark) => mark.blocks.join().includes(blocks) && (!one || mark.place > one.place));
 	});
-	return unsent.length > 0 ? unsent.toReversed() : pending;
+	return unsent.length > 0 ? unsent.toReversed() : trailing;
 }

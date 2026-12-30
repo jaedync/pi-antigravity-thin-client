@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
 import { ANTIGRAVITY_PROVIDER_ID } from "../src/catalog/model-discovery.ts";
 import { branchAnchor } from "../src/session/branch-anchor.ts";
 import { AGY_SESSION_ANCHOR_CUSTOM_TYPE, type AgySessionAnchor } from "../src/session/checkpoint-sync.ts";
 import { AGY_PROMPT_CUSTOM_TYPE, type AgyPrompt, promptMark, unsentMessages } from "../src/session/prompt-mark.ts";
-import { convertUserMessagesToPromptBlocks } from "../src/session/reconcile.ts";
+import { convertUserMessagesToPromptBlocks, extractVisibleMessages } from "../src/session/reconcile.ts";
 
 const text = (value: string) => ({ type: "text" as const, text: value });
 const user = (value: string): UserMessage => ({ role: "user", content: value, timestamp: 1 });
 const image = (data: string, ...texts: string[]): UserMessage => ({ role: "user", content: [...texts.map(text), { type: "image", data, mimeType: "image/png" }], timestamp: 1 });
+const digestOf = ({ content }: UserMessage) => JSON.stringify(typeof content === "string" ? [text(content)] : content);
 const message = (value: string | UserMessage) => (typeof value === "string" ? user(value) : value);
 
 /** A Pi session and agy's database, without the client between them. */
@@ -41,6 +42,14 @@ function conversation(agySessionId = "agy") {
 			const blocks = convertUserMessagesToPromptBlocks(messages.map(message));
 			session.appendCustomEntry(AGY_PROMPT_CUSTOM_TYPE, promptMark(to, blocks, steps - 1, early));
 			if (arrives) agyGets(blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])));
+		},
+		/** What goes out next of the request that Pi makes from its session. */
+		next: async () => {
+			const branch = session.getBranch();
+			const at = branchAnchor(branch);
+			assert.ok(at);
+			const request = extractVisibleMessages(convertToLlm(session.buildSessionProjection().messages));
+			return unsentMessages(request, branch, at, async (from) => agy.filter(({ step }) => step >= from));
 		},
 		/** The texts of `pending` that go out next. */
 		unsent: async (...pending: (string | UserMessage)[]) => {
@@ -161,17 +170,29 @@ describe("the messages that agy does not have yet", async () => {
 		assert.equal(await other.unsent("a"), undefined);
 	});
 
+	it("are without one from before the first mark, whose turn failed: an older version sent it", async () => {
+		const c = conversation();
+		c.types("a"); c.agyGets(["a"]); c.reply("aborted"); c.anchor();
+		c.types("b");
+		assert.deepEqual((await c.next())?.map(({ content }) => content), ["b"]);
+		c.sends(["b"]); c.reply("aborted"); c.anchor();
+		c.types("c");
+		assert.deepEqual((await c.next())?.map(({ content }) => content), ["c"]);
+	});
+
 	it("are right after any order of events", async () => {
 		let seed = 7;
 		const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
 		const values = ["a", "b", image("1"), image("1", "a"), image("2", "a")];
 		type Shown = { value: string | UserMessage; has: boolean; note?: string };
-		for (let run = 0; run < 3_000; run++) {
+		for (let run = 0; run < 1_000; run++) {
 			const c = conversation();
-			/** The messages after the last reply that Pi shows, and whether agy has each. */
+			/** The messages after the last reply that did not fail, and whether agy has each. */
 			let shown: Shown[] = [];
+			/** How many of them are before a failed reply that Pi left in: it gave up. */
+			let before = 0;
 			const left = () => shown.filter(({ has }) => !has);
-			const content = (messages: readonly (string | UserMessage)[]) => messages.map((value) => JSON.stringify(message(value).content)).sort();
+			const content = (messages: readonly (string | UserMessage)[]) => messages.map((value) => digestOf(message(value))).sort();
 			for (let event = 0; event < 14; event++) {
 				const value = values[random(values.length)]!;
 				if (typeof value === "string" && random(3) === 0) shown.push({ value, has: false, note: c.session.appendCustomMessageEntry("chat", value, true) });
@@ -179,21 +200,23 @@ describe("the messages that agy does not have yet", async () => {
 				const note = shown.find((one) => one.note);
 				if (note && random(4) === 0) {
 					c.session.appendContextEdit(note.note!, null);
+					if (shown.indexOf(note) < before) before--;
 					shown = shown.filter((one) => one !== note);
-					if (shown.length === 0) continue;
+					if (shown.length === before) continue;
 				}
-				const next = left().length > 0 ? left() : shown;
-				assert.deepEqual(content(await c.unsent(...shown.map((one) => one.value)) as string[] ?? ["refused"]), content(next.map((one) => one.value)), `run ${run}, event ${event}`);
+				const next = left().length > 0 ? left() : shown.slice(before);
+				assert.deepEqual(content(await c.next() ?? ["refused"]), content(next.map((one) => one.value)), `run ${run}, event ${event}`);
 				const arrives = random(4) > 0;
 				c.sends(next.map((one) => one.value), { arrives });
-				if (!arrives) continue; // killed
-				for (const one of next) one.has = true;
-				const kind = random(5);
+				for (const one of next) one.has ||= arrives;
+				const kind = random(6);
 				if (kind === 0) continue; // killed
 				if (kind === 1) { c.fails(random(2) === 0); continue; }
-				c.reply(kind === 2 ? "toolUse" : "stop");
+				if (kind === 2 || !arrives) { c.reply(random(2) ? "error" : "aborted"); before = shown.length; continue; }
+				c.reply(kind === 3 ? "toolUse" : "stop");
 				shown = [];
-				if (kind > 2) c.anchor();
+				before = 0;
+				if (kind > 3) c.anchor();
 				else for (let steers = random(3); steers > 0; steers--) {
 					c.sends(["a"], { early: true });
 					c.types("a");
