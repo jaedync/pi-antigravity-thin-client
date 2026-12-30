@@ -14,14 +14,22 @@
  * - `sessions`: the confinement of a Pi session, by its session id. This package looks it up
  *   before each use of an agy process, and `wrap` gives the command that agy runs under.
  *
- * A confined session gets an agy process of its own, which no other session uses.
+ * A confined session gets an agy process of its own, which no other session uses. When the
+ * process ends, also in the middle of a turn, the session's next message goes on with its agy
+ * conversation (`anchors`).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { CustomEntry } from "@earendil-works/pi-coding-agent";
+import type { AgySessionAnchor } from "../session/checkpoint-sync.ts";
 import type { AcpProcessProfile } from "./process-manager.ts";
 
 export const CONFINEMENT_KEY = Symbol.for("pi-antigravity-thin-client.confinement.v1");
+
+/** What a confined session reads when a `/reload` of Pi ends its turn. pi-extras knows it by its first words, and goes on. */
+export const CUT_OFF_ERROR =
+	"Antigravity stopped in the middle of its work, because Pi reloaded. Its conversation is kept: a new message goes on with it.";
 
 /** What agy needs beside a read-only view of the files. All paths are absolute. */
 export interface AgyNeeds {
@@ -57,6 +65,8 @@ export interface ConfinementClient {
 export interface ConfinementRegistry {
 	readonly clients: Set<ConfinementClient>;
 	readonly sessions: Map<string, Confinement>;
+	/** This package's own: where each confined session is in its agy conversation. Here, because a `/reload` replaces the copy that wrote it. */
+	anchors?: Map<string, CustomEntry<AgySessionAnchor>>;
 }
 
 export function confinementRegistry(): ConfinementRegistry {
@@ -72,6 +82,10 @@ export function joinConfinement(release: ConfinementClient["release"]): () => vo
 	return () => {
 		clients.delete(client);
 	};
+}
+
+export function confinedAnchors(): Map<string, CustomEntry<AgySessionAnchor>> {
+	return (confinementRegistry().anchors ??= new Map());
 }
 
 export function sessionConfinement(piSessionId: string): Confinement | undefined {

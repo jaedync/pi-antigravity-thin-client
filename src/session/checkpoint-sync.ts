@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { CustomEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { ANTIGRAVITY_PROVIDER_ID } from "../catalog/model-discovery.ts";
 import {
 	type BridgeConfig,
 	type ToolMode,
@@ -45,6 +46,8 @@ export interface AgySessionAnchor {
 	usedTokens?: number;
 	/** 可选的本地 SQLite 会话数据库检查点水位 */
 	dbCheckpoint?: SqliteDbCheckpoint;
+	/** Fork: the turn was cut off, so agy also has what it did after these messages. */
+	cutOff?: true;
 }
 
 export type AnchorMatchResult =
@@ -88,6 +91,15 @@ function isOnlyFailedOrAbortedTurns(
 		}
 	}
 	return true;
+}
+
+/** Fork: only agy's own work, with no message that agy did not get. */
+function isRestOfTurn(delta: readonly (UserMessage | AssistantMessage | ToolResultMessage)[]): boolean {
+	return delta.every(
+		(message) =>
+			message.role === "toolResult" ||
+			(message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER_ID),
+	);
 }
 
 /**
@@ -135,7 +147,7 @@ export function findBranchAnchorForHistory(options: {
 
 		if (anchor.messageCount > 0 && anchor.messageCount < priorMessages.length) {
 			const delta = priorMessages.slice(anchor.messageCount);
-			if (isOnlyFailedOrAbortedTurns(delta)) {
+			if (isOnlyFailedOrAbortedTurns(delta) || (anchor.cutOff && isRestOfTurn(delta))) {
 				const sliceDigest = computeTranscriptDigest(priorMessages.slice(0, anchor.messageCount));
 				if (sliceDigest === anchor.transcriptDigest) {
 					return { kind: "exact", anchor };

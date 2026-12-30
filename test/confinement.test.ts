@@ -8,12 +8,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
-import { normalizeContext, type Message, type Model } from "@earendil-works/pi-ai";
+import { normalizeContext, type AssistantMessage, type Message, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	agyNeeds,
 	CONFINEMENT_KEY,
 	confinementRegistry,
+	CUT_OFF_ERROR,
 	joinConfinement,
 	type AgyNeeds,
 	type Confinement,
@@ -38,7 +39,10 @@ const MODEL: Model<"antigravity-acp"> = {
 	maxTokens: 65_536,
 };
 
-/** Answers each prompt with the confinement, the process and the folder that served it. */
+/**
+ * Answers each prompt with the confinement, the process and the folder that served it. "HOLD" is a turn that
+ * does not end, and "TOOL" one that runs a tool first; the file `held` tells that agy has it.
+ */
 const MOCK_AGY = `#!/usr/bin/env node
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -77,7 +81,18 @@ rl.on("line", (line) => {
     cwds.set(params.sessionId, params.cwd);
     send({ id, result: { sessionId: params.sessionId, models: { availableModels: [] }, configOptions: [] } });
   } else if (method === "session/prompt") {
-    const text = JSON.stringify({ confined: process.env.CONFINED ?? "", pid: process.pid, agySession: params.sessionId, cwd: cwds.get(params.sessionId), startedIn: process.cwd(), args: process.argv.slice(2), token: process.env.SOME_TOKEN ?? "" });
+    const db = new DatabaseSync(path.join(conversations, params.sessionId + ".db"));
+    db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, NULL FROM steps").run();
+    db.close();
+    const asked = params.prompt.map((block) => block.text).join("|");
+    const hold = /HOLD|TOOL/.test(asked);
+    if (asked.includes("TOOL")) {
+      const tool = { toolCallId: "tool-1", name: "run_command", title: "true", kind: "execute", rawInput: { CommandLine: "true" } };
+      send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call", status: "in_progress", ...tool } } });
+      setTimeout(() => send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call_update", status: "completed", ...tool } } }), 20);
+    }
+    if (hold) return fs.writeFileSync(path.join(conversations, "held"), "");
+    const text = JSON.stringify({ asked, confined: process.env.CONFINED ?? "", pid: process.pid, agySession: params.sessionId, cwd: cwds.get(params.sessionId), startedIn: process.cwd(), args: process.argv.slice(2), token: process.env.SOME_TOKEN ?? "" });
     send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
     send({ id, result: { stopReason: "end_turn" } });
   } else send({ id, result: {} });
@@ -86,6 +101,8 @@ rl.on("close", () => process.exit(0));
 `;
 
 interface Served {
+	/** All that agy got for this prompt. */
+	asked: string;
 	confined: string;
 	pid: number;
 	agySession: string;
@@ -119,6 +136,14 @@ async function withCoordinator(
 		coordinator: TurnCoordinator;
 		config: BridgeConfig;
 		prompt(sessionId: string, text?: string): Promise<Served>;
+		/** The same, as Pi's message: also for a turn that fails or stops for a tool. */
+		ask(sessionId: string, text: string): Promise<AssistantMessage>;
+		/** Adds what Pi puts into the session itself. */
+		add(sessionId: string, message: Message): void;
+		/** As Pi's /reload: this copy of the extension ends and the next one takes its place. */
+		reload(): Promise<void>;
+		/** The copy that runs now. */
+		now(): TurnCoordinator;
 		forget(sessionId: string): void;
 		/** What went into main's Pi session, and how often its branch was read. */
 		main: { entries: unknown[]; reads: number };
@@ -132,8 +157,7 @@ async function withCoordinator(
 	const broker = new AgyTurnMirrorBroker();
 	const main = { entries: [] as unknown[], reads: 0 };
 	const pi = { appendEntry: (...entry: unknown[]) => void main.entries.push(entry), getSessionName: () => undefined, setSessionName() {} } as unknown as ExtensionAPI;
-	const coordinator = new TurnCoordinator(pi, processes, broker, config);
-	coordinator.setActiveContext({
+	const context = {
 		hasUI: false,
 		cwd: dir,
 		isProjectTrusted: () => true,
@@ -145,11 +169,27 @@ async function withCoordinator(
 			},
 		},
 		ui: { setStatus() {}, notify() {} },
-	} as unknown as ExtensionContext);
+	} as unknown as ExtensionContext;
+	const start = (manager: AcpProcessManager) => {
+		const made = new TurnCoordinator(pi, manager, broker, config);
+		made.setActiveContext(context);
+		return made;
+	};
+	const coordinator = start(processes);
+	let current = coordinator;
 	const tools = createAgyMirrorToolDefinitions(broker).map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const histories = new Map<string, Message[]>();
 	const registry = confinementRegistry();
 	const before = new Set(registry.sessions.keys());
+	const ask = async (sessionId: string, text: string): Promise<AssistantMessage> => {
+		const messages: Message[] = [
+			...(histories.get(sessionId) ?? []),
+			{ role: "user", content: text, timestamp: Date.now() },
+		];
+		const answer = await current.streamSimple(MODEL, normalizeContext({ messages, tools }), { sessionId }).result();
+		histories.set(sessionId, [...messages, answer]);
+		return answer;
+	};
 	try {
 		await run({
 			dir,
@@ -157,23 +197,24 @@ async function withCoordinator(
 			coordinator,
 			config,
 			async prompt(sessionId, text = "Go") {
-				const messages: Message[] = [
-					...(histories.get(sessionId) ?? []),
-					{ role: "user", content: text, timestamp: Date.now() },
-				];
-				const stream = coordinator.streamSimple(MODEL, normalizeContext({ messages, tools }), { sessionId });
-				const answer = await stream.result();
+				const answer = await ask(sessionId, text);
 				if (answer.stopReason === "error") throw new Error(answer.errorMessage);
-				histories.set(sessionId, [...messages, answer]);
 				const reply = answer.content.find((part) => part.type === "text");
 				assert.ok(reply?.type === "text", JSON.stringify(answer));
 				return JSON.parse(reply.text) as Served;
+			},
+			ask,
+			add: (sessionId, message) => void histories.set(sessionId, [...(histories.get(sessionId) ?? []), message]),
+			now: () => current,
+			async reload() {
+				await current.dispose();
+				current = start(new AcpProcessManager());
 			},
 			forget: (sessionId) => void histories.delete(sessionId),
 			main,
 		});
 	} finally {
-		await coordinator.dispose();
+		await current.dispose();
 		for (const key of registry.sessions.keys()) if (!before.has(key)) registry.sessions.delete(key);
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
@@ -231,6 +272,59 @@ describe("sessions that another extension confines", posix, () => {
 			assert.equal(resumed.cwd, work);
 			assert.deepEqual(main.entries, [], "its anchor does not go into main's session");
 			assert.equal(main.reads, reads, "main's branch does not restore it");
+		});
+	});
+
+	it("goes on with a conversation after a reload of Pi", async () => {
+		await withCoordinator(async ({ dir, prompt, reload }) => {
+			const { sessions } = confinementRegistry();
+			sessions.set("child", confinementOf(dir));
+			const before = await prompt("child");
+			await reload();
+			sessions.set("child", confinementOf(dir));
+			const after = await prompt("child", "Go on");
+			assert.equal(after.agySession, before.agySession);
+			assert.notEqual(after.pid, before.pid);
+			assert.equal(after.asked, "Go on", "agy gets the new message alone");
+		});
+	});
+
+	it("tells that a reload cut a turn off, and the next message goes on with it", async () => {
+		await withCoordinator(async ({ dir, ask, prompt, reload }) => {
+			const { sessions } = confinementRegistry();
+			sessions.set("child", confinementOf(dir));
+			const held = path.join(dir, ".gemini", "antigravity-cli", "conversations", "held");
+			for (const task of ["HOLD the first turn", "HOLD a later turn"]) {
+				const turn = ask("child", task);
+				while (!fs.existsSync(held)) await new Promise((resolve) => setTimeout(resolve, 10));
+				fs.rmSync(held);
+				await reload();
+				const cut = await turn;
+				assert.equal(cut.stopReason, "error");
+				assert.equal(cut.errorMessage, CUT_OFF_ERROR);
+				const after = await prompt("child", "Go on");
+				assert.equal(after.agySession, cut.responseId);
+				assert.equal(after.asked, "Go on");
+			}
+		});
+	});
+
+	it("goes on with a turn that its confinement ended after a tool", async () => {
+		await withCoordinator(async ({ dir, coordinator, ask, add, prompt }) => {
+			const { sessions } = confinementRegistry();
+			const child = confinementOf(dir);
+			sessions.set("child", child);
+			const cut = await ask("child", "Run a TOOL");
+			assert.equal(cut.stopReason, "toolUse");
+			const call = cut.content.find((part) => part.type === "toolCall");
+			assert.ok(call?.type === "toolCall");
+			add("child", { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "done" }], isError: false, timestamp: Date.now() });
+			// pi-extras moves a child to a new session between two steps, for example after a settings change.
+			await coordinator.releaseConfinement(child.id);
+			sessions.set("child", confinementOf(dir));
+			const after = await prompt("child", "Go on");
+			assert.equal(after.agySession, cut.responseId);
+			assert.equal(after.asked, "Go on");
 		});
 	});
 
@@ -374,13 +468,19 @@ function randomFrom(seed: number): (below: number) => number {
 
 describe("any order of starts, prompts, confinements and ends", posix, () => {
 	for (const seed of [1, 2, 5]) {
-		it(`never lets a subagent share a process or a folder with main or another one (seed ${seed})`, async () => {
-			await withCoordinator(async ({ dir, coordinator, prompt, forget }) => {
+		it(`never lets a subagent share a process or a folder with main or another one, or lose its conversation (seed ${seed})`, async () => {
+			await withCoordinator(async ({ dir, now: coordinator, ask, prompt, forget: forgetHistory, reload }) => {
 				const next = randomFrom(seed);
 				const { sessions } = confinementRegistry();
 				const names = ["a", "b", "c"].map((name) => `${name}-${seed}`);
 				const usersOf = new Map<number, Set<string>>();
 				const steps: string[] = [];
+				const conversationOf = new Map<string, string>();
+				const forget = (name: string) => {
+					forgetHistory(name);
+					conversationOf.delete(name);
+				};
+				const held = path.join(dir, ".gemini", "antigravity-cli", "conversations", "held");
 				// Each subagent has its folder; the first two write, each in a worktree of its own.
 				const folderOf = (name: string) => path.join(dir, name);
 				for (const name of names) fs.mkdirSync(folderOf(name));
@@ -394,29 +494,50 @@ describe("any order of starts, prompts, confinements and ends", posix, () => {
 					const users = usersOf.get(served.pid) ?? new Set();
 					usersOf.set(served.pid, users.add(`${name}/${now}`));
 					if (now) assert.equal(users.size, 1, `a shared process: ${[...users]}; ${steps.join(", ")}`);
+					assert.equal(served.agySession, conversationOf.get(name) ?? served.agySession, steps.join(", "));
+					conversationOf.set(name, served.agySession);
 				};
-				for (let step = 0; step < 14; step++) {
+				const reloadAll = async () => {
+					await reload();
+					// Main goes on from its own session file, which this test does not have.
+					for (const name of ["main", ...names]) if (!sessions.has(name)) forget(name);
+				};
+				for (let step = 0; step < 18; step++) {
 					const name = names[next(names.length)];
-					const action = ["prompt", "prompt", "together", "confine", "end", "close"][next(6)];
+					const action = ["prompt", "prompt", "together", "confine", "end", "close", "reload", "cut off"][next(8)];
 					steps.push(`${action} ${name}`);
 					if (action === "prompt") check(name, await prompt(name));
 					else if (action === "together") {
 						const all = ["main", ...names];
 						const served = await Promise.all(all.map((each) => prompt(each)));
 						served.forEach((each, index) => check(all[index], each));
+					} else if (action === "reload") await reloadAll();
+					else if (action === "cut off") {
+						const { id } = sessions.get(name) ?? {};
+						if (id === undefined) continue;
+						const turn = ask(name, "HOLD");
+						while (!fs.existsSync(held)) await new Promise((resolve) => setTimeout(resolve, 10));
+						fs.rmSync(held);
+						if (next(2) === 0) await reloadAll();
+						else await coordinator().releaseConfinement(id);
+						const { errorMessage, responseId = "" } = await turn;
+						assert.equal(errorMessage, CUT_OFF_ERROR, steps.join(", "));
+						assert.equal(responseId, conversationOf.get(name) ?? responseId, steps.join(", "));
+						conversationOf.set(name, responseId);
+						check(name, await prompt(name, "Go on"));
 					} else if (action === "confine") {
 						// As pi-extras does when it launches a subagent again: a new confinement for the same session.
 						const { id } = sessions.get(name) ?? {};
 						if (id === undefined) forget(name);
-						else await coordinator.releaseConfinement(id);
+						else await coordinator().releaseConfinement(id);
 						confine(name);
 					} else if (action === "end") {
 						const { id } = sessions.get(name) ?? {};
 						if (id === undefined) continue;
-						await coordinator.releaseConfinement(id);
+						await coordinator().releaseConfinement(id);
 						for (const [pid, users] of usersOf) if (users.has(`${name}/${id}`)) assert.equal(isPidAlive(pid), false, steps.join(", "));
 					} else {
-						await coordinator.invalidatePiSession(name);
+						await coordinator().invalidatePiSession(name);
 						forget(name);
 					}
 				}

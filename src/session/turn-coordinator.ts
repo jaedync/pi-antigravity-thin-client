@@ -20,7 +20,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CustomEntry, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
-import { confinedProfile, sessionConfinement } from "../acp/confinement.ts";
+import { type Confinement, confinedAnchors, confinedProfile, CUT_OFF_ERROR, sessionConfinement } from "../acp/confinement.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
@@ -505,8 +505,8 @@ export class TurnCoordinator {
 	private readonly mirrorBroker: AgyTurnMirrorBroker;
 	private readonly ledgers = new Map<string, ManagedSessionLedger>();
 	private readonly ledgersByAgyId = new Map<string, ManagedSessionLedger>();
-	/** Fork: where each confined session goes on after its process ended, by its Pi session. */
-	private readonly confinedAnchors = new Map<string, CustomEntry<AgySessionAnchor>>();
+	/** Fork: the messages of each confined session's last request, by its Pi session: a turn that is cut off is anchored there. */
+	private readonly confinedRequests = new Map<string, ReturnType<typeof extractVisibleMessages>>();
 	private readonly auxUpdateListeners = new Map<
 		string,
 		(update: AcpSessionUpdatePayload) => void
@@ -1195,18 +1195,68 @@ export class TurnCoordinator {
 	}
 
 	/**
-	 * Fork: ends the sessions and the processes that the confinement `id` started. A session keeps
-	 * its anchor in memory, so that its next prompt goes on with `session/resume`.
+	 * Fork: ends the sessions and the processes that the confinement `id` started.
 	 */
 	async releaseConfinement(id: string): Promise<void> {
-		const confined = [...this.ledgers.values()].filter(({ conn }) => conn.profile.confinement?.id === id);
+		await this.parkConfined((confinement) => confinement.id === id);
+		await this.processManager.evictConfined(id);
+	}
+
+	/**
+	 * Fork: ends confined sessions. Each keeps its anchor in memory, also when it ends in the middle
+	 * of a turn, so that its next prompt goes on with `session/resume`.
+	 */
+	private async parkConfined(chosen: (confinement: Confinement) => boolean = () => true): Promise<void> {
 		await Promise.allSettled(
-			confined.map(async (ledger) => {
-				await this.persistTurnAnchor(undefined, ledger.piSessionKey);
+			[...this.ledgers.values()].map(async (ledger) => {
+				const { confinement } = ledger.conn.profile;
+				if (!confinement || !chosen(confinement)) return;
+				const asked = this.confinedRequests.get(ledger.piSessionKey);
+				this.confinedRequests.delete(ledger.piSessionKey);
+				const pump = ledger.activePump;
+				if (!pump && ledger.parkedCalls.size === 0) {
+					await this.persistTurnAnchor(undefined, ledger.piSessionKey);
+					await this.teardownLedger(ledger);
+					return;
+				}
+				const { lastPromptStartStepIdx: promptStart } = ledger;
+				// Before agy recorded the prompt, its conversation lacks the message, so the turn can't go on there.
+				const recorded =
+					promptStart !== undefined &&
+					((await countUserInputStepsSince(this.currentConfig, ledger.agySessionId, promptStart + 1)) ?? 0) > 0;
+				if (recorded) pump?.queue.push({ kind: "prompt_error", error: new Error(CUT_OFF_ERROR), promptSeq: pump.promptSeq });
 				await this.teardownLedger(ledger);
+				if (recorded && asked) await this.anchorCutOffTurn(ledger, asked);
 			}),
 		);
-		await this.processManager.evictConfined(id);
+	}
+
+	private async anchorCutOffTurn(ledger: ManagedSessionLedger, asked: ReturnType<typeof extractVisibleMessages>): Promise<void> {
+		const dbCheckpoint = await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId);
+		if (!dbCheckpoint) return;
+		this.keepConfinedAnchor(ledger, {
+			version: 1,
+			agySessionId: ledger.agySessionId,
+			toolMode: ledger.toolMode,
+			transcriptDigest: computeTranscriptDigest(asked),
+			messageCount: asked.length,
+			mountDigest: ledger.mountDigest,
+			toolsDigest: ledger.toolsDigest,
+			dbCheckpoint,
+			cutOff: true,
+		});
+	}
+
+	/** Fork: `this.pi` writes to main's session, and a confined session is another one. */
+	private keepConfinedAnchor(ledger: ManagedSessionLedger, anchor: AgySessionAnchor): void {
+		confinedAnchors().set(ledger.piSessionKey, {
+			type: "custom",
+			id: ledger.agySessionId,
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			customType: AGY_SESSION_ANCHOR_CUSTOM_TYPE,
+			data: anchor,
+		});
 	}
 
 	/** 在每轮对话正常稳定完结时，将最新会话锚点（含可选 SQLite 检查点）追加进 Pi `.jsonl` 分支 */
@@ -1306,15 +1356,7 @@ export class TurnCoordinator {
 		};
 
 		if (ledger.conn.profile.confinement) {
-			// Fork: `this.pi` writes to main's session, and a confined session is another one.
-			this.confinedAnchors.set(key, {
-				type: "custom",
-				id: ledger.agySessionId,
-				parentId: null,
-				timestamp: new Date().toISOString(),
-				customType: AGY_SESSION_ANCHOR_CUSTOM_TYPE,
-				data: anchor,
-			});
+			this.keepConfinedAnchor(ledger, anchor);
 			return;
 		}
 		try {
@@ -1639,6 +1681,7 @@ export class TurnCoordinator {
 		this.steerOrderBlocked.clear();
 		for (const timer of this.earlySteerTimers.values()) clearTimeout(timer);
 		this.earlySteerTimers.clear();
+		await this.parkConfined();
 		for (const ledger of Array.from(this.ledgers.values())) {
 			await this.teardownLedger(ledger);
 		}
@@ -1954,6 +1997,7 @@ export class TurnCoordinator {
 		const hostMcpTools = filterToolsForHostMcpBridge(declaredTools, this.currentConfig);
 		const toolsDigest = computeToolsFingerprint(hostMcpTools);
 		const visibleMessages = extractVisibleMessages(context.messages);
+		if (sessionConfinement(piSessionKey)) this.confinedRequests.set(piSessionKey, visibleMessages);
 
 		// Thin-client policy: never make up a prompt when there is no new user message
 		// and no active Antigravity turn to continue.
@@ -3388,7 +3432,7 @@ export class TurnCoordinator {
 				.filter((m): m is UserMessage => m.role === "user");
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
-			const confinedAnchor = this.confinedAnchors.get(params.piSessionKey);
+			const confinedAnchor = confinedAnchors().get(params.piSessionKey);
 			const branchEntries = confinement
 				? confinedAnchor ? [confinedAnchor] : []
 				: (this.activeContext?.sessionManager?.getBranch?.() ?? []);
