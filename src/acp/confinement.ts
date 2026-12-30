@@ -106,6 +106,12 @@ export function confinedProfile(confinement: Confinement | undefined): Partial<A
 	return confinement ? { confinement, ...(confinement.readOnly ? { inheritMcp: false } : {}) } : {};
 }
 
+/**
+ * The tools of a read-only session's agent. Its agent file turns the MCP servers off, and an agent file
+ * that names no tools has neither a shell nor a search. The sandbox, not this list, keeps the session read-only.
+ */
+export const READ_ONLY_TOOLS: readonly string[] = ["read_file", "run_command", "manage_task", "search_web"];
+
 const realOrSame = (file: string): string => (fs.existsSync(file) ? fs.realpathSync(file) : file);
 
 /** Where agy keeps its files. It makes the kept folders, because only a folder that exists can be kept. */

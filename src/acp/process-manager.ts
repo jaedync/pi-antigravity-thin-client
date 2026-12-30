@@ -12,7 +12,7 @@ import {
 	type ResolvedBinary,
 	resolveAgyBinary,
 } from "./binary-resolver.ts";
-import { type Confinement, confineSpawn } from "./confinement.ts";
+import { type Confinement, confineSpawn, READ_ONLY_TOOLS } from "./confinement.ts";
 import {
 	type AcpElicitationCreateParams,
 	type AcpElicitationCreateResult,
@@ -243,6 +243,12 @@ function resolveManagedAgentMaterialization(
 			? readUserCustomAgentFile(profile.geminiDir, profile.userAgentName)
 			: undefined;
 
+	// Fork: see READ_ONLY_TOOLS. In `pi-tools` mode agy has no tools of its own.
+	const tools =
+		profile.confinement?.readOnly && !profile.disableBuiltinTools
+			? ["tools:", ...READ_ONLY_TOOLS.map((tool) => `  - ${tool}`)]
+			: [];
+
 	const specHash = crypto
 		.createHash("sha256")
 		.update(
@@ -261,6 +267,7 @@ function resolveManagedAgentMaterialization(
 				inheritMcp: profile.inheritMcp,
 				mountedPluginPaths: profile.mountedPluginPaths,
 				agentSchemaRev: 2,
+				...(tools.length > 0 ? { tools } : {}),
 			}),
 		)
 		.digest("hex")
@@ -297,6 +304,7 @@ function resolveManagedAgentMaterialization(
 		if (!profile.inheritMcp) {
 			mergedLines.push("inheritMcp: false");
 		}
+		if (!userCustomAgent.frontmatterLines.some((line) => line.startsWith("tools:"))) mergedLines.push(...tools);
 		if (profile.mountedPluginPaths.length > 0) {
 			mergedLines.push("plugins:");
 			for (const pluginPath of profile.mountedPluginPaths) {
@@ -325,6 +333,7 @@ function resolveManagedAgentMaterialization(
 				"  - manage_task",
 			);
 		}
+		yamlLines.push(...tools);
 		if (profile.excludeDefaultComponents) {
 			yamlLines.push("excludeDefaultComponents: true");
 		}

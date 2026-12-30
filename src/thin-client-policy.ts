@@ -38,7 +38,7 @@ export class ThinClientPolicyError extends Error {
 }
 
 export const REPLAY_REFUSED =
-	"refusing to replay earlier conversation into Antigravity (model switch, compaction, branch navigation or a lost agy session). Start a new Pi session (/new) and select the Antigravity model before the first message.";
+	"refusing to replay earlier conversation into Antigravity (model switch, compaction, branch navigation, a lost agy session, or a reload before a subagent read its last message). Start a new Pi session (/new) and select the Antigravity model before the first message, or start a new subagent.";
 
 export const RESUME_DIVERGED_REFUSED =
 	"refusing to continue from this point. The Antigravity conversation got further prompts after it (from a later message on another branch, a forked Pi session or another client), and Antigravity cannot go back without rewriting its history. Continue from the latest message of this conversation, or start a new Pi session (/new).";

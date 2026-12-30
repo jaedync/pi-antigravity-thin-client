@@ -281,10 +281,10 @@ describe("sessions that another extension confines", posix, () => {
 			assert.equal(again.pid, confined.pid, "its next prompt uses the same process");
 			assert.equal(again.agySession, confined.agySession);
 			const agent = confined.args[confined.args.indexOf("--agent") + 1];
-			assert.match(
-				fs.readFileSync(path.join(dir, ".gemini", "config", "agents", agent, "agent.md"), "utf8"),
-				/^inheritMcp: false$/m,
-			);
+			const agentFile = fs.readFileSync(path.join(dir, ".gemini", "config", "agents", agent, "agent.md"), "utf8");
+			assert.match(agentFile, /^inheritMcp: false$/m);
+			assert.match(agentFile, /^tools:\n(?: {2}- \w+\n)* {2}- run_command\n/m, "without a list it has no shell");
+			assert.doesNotMatch(agentFile, /write_file|edit_file/);
 			assert.ok(!main.args.includes("--agent"), "main keeps its MCP servers");
 		});
 	});
