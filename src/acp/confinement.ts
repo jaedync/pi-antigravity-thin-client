@@ -16,12 +16,12 @@
  *
  * A confined session gets an agy process of its own, which no other session uses. When the
  * process ends, also in the middle of a turn, the session's next message goes on with its agy
- * conversation (`anchors`).
+ * conversation (`confinedAnchors`).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { CustomEntry } from "@earendil-works/pi-coding-agent";
+import { liveWorkDir, SessionFile } from "../background/live-work-store.ts";
 import type { AgySessionAnchor } from "../session/checkpoint-sync.ts";
 import type { AcpProcessProfile } from "./process-manager.ts";
 
@@ -70,8 +70,6 @@ export interface ConfinementClient {
 export interface ConfinementRegistry {
 	readonly clients: Set<ConfinementClient>;
 	readonly sessions: Map<string, Confinement>;
-	/** This package's own: where each confined session is in its agy conversation. Here, because a `/reload` replaces the copy that wrote it. */
-	anchors?: Map<string, CustomEntry<AgySessionAnchor>>;
 }
 
 export function confinementRegistry(): ConfinementRegistry {
@@ -89,9 +87,14 @@ export function joinConfinement(release: ConfinementClient["release"]): () => vo
 	};
 }
 
-export function confinedAnchors(): Map<string, CustomEntry<AgySessionAnchor>> {
-	return (confinementRegistry().anchors ??= new Map());
-}
+const isAnchor = (value: unknown): value is AgySessionAnchor =>
+	typeof value === "object" && value !== null && "version" in value && value.version === 1 && "agySessionId" in value && typeof value.agySessionId === "string";
+
+/**
+ * Where each confined session is in its agy conversation. In files, because the extension can write
+ * only to main's Pi session, and a subagent goes on after Pi started again. live-work-store.ts prunes the folder.
+ */
+export const confinedAnchors = new SessionFile<AgySessionAnchor>(liveWorkDir, ".anchor.json", isAnchor);
 
 export function sessionConfinement(piSessionId: string): Confinement | undefined {
 	return confinementRegistry().sessions.get(piSessionId);

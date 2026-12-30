@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { resolvePiAgentDir } from "../config.ts";
 
 /** A background task or subagent of agy, as the agent needs it to start it again. */
 export interface LiveTask {
@@ -142,6 +143,8 @@ export class SessionFile<T> {
 		fs.rmSync(this.file(piSessionId), { force: true });
 	}
 }
+
+export const liveWorkDir = (): string => path.join(resolvePiAgentDir(), "cache", "antigravity-live-work");
 
 /** The two files of a session. Each has one writer: live-work.ts the record, restart-wake.ts the report. */
 export class LiveWorkStore {

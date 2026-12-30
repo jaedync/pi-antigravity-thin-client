@@ -19,7 +19,7 @@ import {
 	resolveAgyBinary,
 } from "./acp/binary-resolver.ts";
 import { BackgroundActivityController } from "./background/background-controller.ts";
-import { LiveWorkStore } from "./background/live-work-store.ts";
+import { LiveWorkStore, liveWorkDir } from "./background/live-work-store.ts";
 import { RestartWake } from "./background/restart-wake.ts";
 import { joinConfinement } from "./acp/confinement.ts";
 import { AcpProcessManager } from "./acp/process-manager.ts";
@@ -313,7 +313,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	// 2b. What agy does between Pi turns (background tasks, turns it takes on its own):
 	// a live widget and session cards. Display only; nothing goes to agy or the model.
-	const liveWork = new LiveWorkStore(() => path.join(resolvePiAgentDir(), "cache", "antigravity-live-work"));
+	const liveWork = new LiveWorkStore(liveWorkDir);
 	const background = new BackgroundActivityController(pi, coordinator, liveWork);
 	mirrorBroker.setEmptyResultNote((context) => background.emptyResultNote(context));
 	coordinator.setOutOfTurnListener((agySessionId, update) => background.onOutOfTurnUpdate(agySessionId, update));

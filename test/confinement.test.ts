@@ -173,6 +173,8 @@ async function withCoordinator(
 ): Promise<void> {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-confined-")));
 	const agyBin = path.join(dir, "mock-agy.mjs");
+	const { PI_CODING_AGENT_DIR: agentDir } = process.env;
+	process.env.PI_CODING_AGENT_DIR = path.join(dir, "agent");
 	fs.writeFileSync(agyBin, MOCK_AGY, { mode: 0o755 });
 	const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, toolMode, agyBin, geminiDir: path.join(dir, ".gemini") };
 	const processes = new AcpProcessManager();
@@ -201,8 +203,7 @@ async function withCoordinator(
 	let current = coordinator;
 	const tools = createAgyMirrorToolDefinitions(broker).map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const histories = new Map<string, Message[]>();
-	const registry = confinementRegistry();
-	const before = new Set(registry.sessions.keys());
+	const before = new Set(confinementRegistry().sessions.keys());
 	const conversations = path.join(config.geminiDir, "antigravity-cli", "conversations");
 	const ask = async (sessionId: string, text: string, model = MODEL.id): Promise<AssistantMessage> => {
 		const messages: Message[] = [
@@ -253,7 +254,10 @@ async function withCoordinator(
 		});
 	} finally {
 		await current.dispose();
-		for (const key of registry.sessions.keys()) if (!before.has(key)) registry.sessions.delete(key);
+		const { sessions } = confinementRegistry();
+		for (const key of sessions.keys()) if (!before.has(key)) sessions.delete(key);
+		if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = agentDir;
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 }
@@ -339,6 +343,19 @@ describe("sessions that another extension confines", posix, () => {
 			const after = await prompt("child", "Go on");
 			assert.equal(after.agySession, before.agySession);
 			assert.notEqual(after.pid, before.pid);
+			assert.equal(after.asked, "Go on", "agy gets the new message alone");
+		});
+	});
+
+	it("goes on with a conversation after Pi started again", async () => {
+		await withCoordinator(async ({ dir, prompt, reload }) => {
+			confinementRegistry().sessions.set("child", confinementOf(dir));
+			const before = await prompt("child");
+			await reload();
+			Reflect.deleteProperty(globalThis, CONFINEMENT_KEY);
+			confinementRegistry().sessions.set("child", confinementOf(dir));
+			const after = await prompt("child", "Go on");
+			assert.equal(after.agySession, before.agySession);
 			assert.equal(after.asked, "Go on", "agy gets the new message alone");
 		});
 	});

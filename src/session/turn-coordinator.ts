@@ -507,6 +507,15 @@ function shouldRebuildForProjectionSync(
 	return false;
 }
 
+const anchorEntry = (data: AgySessionAnchor): CustomEntry<AgySessionAnchor> => ({
+	type: "custom",
+	id: data.agySessionId,
+	parentId: null,
+	timestamp: new Date().toISOString(),
+	customType: AGY_SESSION_ANCHOR_CUSTOM_TYPE,
+	data,
+});
+
 /**
  * 双模会话与流式推理总协调器。
  * 统一调度模式 B（`pi-tools`）、模式 A（`agy-tools`）与混合模式（`hybrid`）。
@@ -1265,14 +1274,12 @@ export class TurnCoordinator {
 
 	/** Fork: `this.pi` writes to main's session, and a confined session is another one. */
 	private keepConfinedAnchor(ledger: ManagedSessionLedger, anchor: AgySessionAnchor): void {
-		confinedAnchors().set(ledger.piSessionKey, {
-			type: "custom",
-			id: ledger.agySessionId,
-			parentId: null,
-			timestamp: new Date().toISOString(),
-			customType: AGY_SESSION_ANCHOR_CUSTOM_TYPE,
-			data: anchor,
-		});
+		try {
+			confinedAnchors.write(ledger.piSessionKey, anchor);
+		} catch (error) {
+			// The process must still end.
+			this.activeContext?.ui.notify(`A subagent can't go on with its Antigravity conversation later: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
 	}
 
 	private anchorOf(ledger: ManagedSessionLedger, dbCheckpoint: SqliteDbCheckpoint | undefined): AgySessionAnchor {
@@ -3493,11 +3500,11 @@ export class TurnCoordinator {
 				.filter((m): m is UserMessage => m.role === "user");
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
-			const confinedAnchor = confinedAnchors().get(params.piSessionKey);
+			const confinedAnchor = confinement && confinedAnchors.read(params.piSessionKey)?.value;
 			// Fork: the branch of Pi's session says nothing about a subagent's.
 			const session = this.activeContext?.sessionManager;
 			const branchEntries = confinement
-				? confinedAnchor ? [confinedAnchor] : []
+				? confinedAnchor ? [anchorEntry(confinedAnchor)] : []
 				: session?.getSessionId?.() === params.piSessionKey ? (session.getBranch?.() ?? []) : [];
 			const ofBranch = confinement ? undefined : branchAnchor(branchEntries)?.anchor;
 			const mayHaveMessages = ofBranch !== undefined && (await hasSteps(this.currentConfig, ofBranch.agySessionId)) !== false;
