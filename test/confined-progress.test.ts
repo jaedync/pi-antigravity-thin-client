@@ -25,9 +25,9 @@ describe("which messages the agy of a subagent has", () => {
 	});
 
 	it("takes the number of prompts while no other client can write, when agy has another text", () => {
-		assert.equal(progressWhileOurs(sentOut("a", "b"), recorded("A", "B")).had.count, 3);
-		assert.equal(progressWhileOurs(sentOut("a", "b"), recorded("A")).had.count, 2);
-		assert.equal(progressWhileOurs(sentOut(), recorded("A")).had.count, 1);
+		assert.equal(progressWhileOurs(sentOut("a", "b"), recorded("A", "B"))?.had.count, 3);
+		assert.equal(progressWhileOurs(sentOut("a", "b"), recorded("A"))?.had.count, 2);
+		assert.equal(progressWhileOurs(sentOut(), recorded("A")), undefined);
 	});
 
 	it("has all messages when it answered the newest prompt, also when it recorded none or only a part", () => {

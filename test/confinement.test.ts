@@ -445,8 +445,7 @@ describe("sessions that another extension confines", posix, () => {
 				await turn;
 				if (change) edit("child", change);
 				const next = await ask("child", "Go on");
-				if (change) assert.match(next.errorMessage ?? "", /refusing to replay earlier conversation/, what);
-				else assert.equal(next.stopReason, "stop", next.errorMessage);
+				assert.match(next.errorMessage ?? "", change ? /refusing to replay earlier conversation/ : /got further prompts after it/, what);
 				assert.equal(recorded().filter((text) => text.includes("request")).length, 1, what);
 			});
 		}
@@ -578,21 +577,52 @@ describe("sessions that another extension confines", posix, () => {
 	});
 
 	it("does not go on after another client prompted the conversation, also with the text of a message that agy refused", async () => {
-		for (const foreign of [["Other client: start a job", "REJECT Continue"], ["REJECT Continue"]]) {
+		const other = "Other client: start a job";
+		for (const [message, foreign, when] of [
+			["REJECT Continue", [other, "REJECT Continue"], "after"],
+			["REJECT Continue", ["REJECT Continue"], "after"],
+			["REJECT Continue", ["REJECT Continue"], "after, locked"],
+			["DIE", [other], "before"],
+			["DIE", [other], "after"],
+		] as const) {
 			await withCoordinator(async ({ dir, config, now, ask, recorded }) => {
 				const child = confinementOf(dir);
 				confinementRegistry().sessions.set("child", child);
 				const { responseId } = await ask("child", "Go");
-				await ask("child", "REJECT Continue");
-				await now().releaseConfinement(child.id);
+				await ask("child", message);
 				const db = new DatabaseSync(path.join(config.geminiDir, "antigravity-cli", "conversations", `${responseId}.db`));
-				for (const text of foreign) db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(text));
+				const prompt = () => {
+					for (const text of foreign) db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(text));
+				};
+				if (when === "before") prompt();
+				if (when === "after, locked") db.exec("BEGIN EXCLUSIVE");
+				await now().releaseConfinement(child.id);
+				if (when === "after, locked") db.exec("COMMIT");
+				if (when !== "before") prompt();
 				db.close();
 				confinementRegistry().sessions.set("child", confinementOf(dir));
-				assert.match((await ask("child", "Go on")).errorMessage ?? "", /got further prompts after it/, foreign.join());
-				assert.deepEqual(recorded(), ["Go", ""]);
+				const what = `${message}, ${foreign.join()}, ${when}`;
+				assert.match((await ask("child", "Go on")).errorMessage ?? "", /got further prompts after it/, what);
+				assert.equal(recorded().includes("Go on"), false, what);
 			});
 		}
+	});
+
+	it("sends an answered message only once, when the database was behind and locked", async () => {
+		await withCoordinator(async ({ dir, config, now, ask, recorded }) => {
+			const child = confinementOf(dir);
+			confinementRegistry().sessions.set("child", child);
+			const { responseId } = await ask("child", "Go");
+			const turn = ask("child", "LAG job");
+			assert.equal((await turn).stopReason, "stop");
+			const db = new DatabaseSync(path.join(config.geminiDir, "antigravity-cli", "conversations", `${responseId}.db`));
+			db.exec("BEGIN EXCLUSIVE");
+			await now().releaseConfinement(child.id);
+			db.close();
+			confinementRegistry().sessions.set("child", confinementOf(dir));
+			await ask("child", "Go on");
+			assert.equal(recorded().some((line) => line.includes("LAG job|")), false, recorded().join());
+		});
 	});
 
 	it("tries a failed message again in the same conversation, also when Pi leaves the failed reply out", async () => {

@@ -47,14 +47,15 @@ const placeOf = (sent: readonly SentPrompt[], prompt: AgyPrompt): number => sent
 
 /**
  * The progress at a later checkpoint. `recorded`: the prompts that agy's database got between the two, oldest first.
- * While the process of this session writes there, all of them are ours.
+ * While the process of this session writes there, they are ours. Undefined when none went out, so another client prompted agy.
  */
-export function progressWhileOurs({ had, sent }: ConfinedProgress, recorded: readonly AgyPrompt[]): ConfinedProgress {
+export function progressWhileOurs({ had, sent }: ConfinedProgress, recorded: readonly AgyPrompt[]): ConfinedProgress | undefined {
 	if (recorded.length === 0) return { had, sent };
 	const known = Math.max(...recorded.map((prompt) => placeOf(sent, prompt)));
 	// Without the same text their number tells which one is the newest.
 	const at = known === -1 ? Math.min(recorded.length, sent.length) - 1 : known;
-	return { had: sent[at]?.has ?? had, sent: sent.slice(at + 1) };
+	const newest = sent[at];
+	return newest && { had: newest.has, sent: sent.slice(at + 1) };
 }
 
 /** The same after the process ended. Undefined when another client prompted agy: one of the prompts is not the next one that went out. */

@@ -1254,6 +1254,7 @@ export class TurnCoordinator {
 				const promptSeq = pump?.promptSeq ?? 0;
 				// While agy did not record each prompt of the turn, its conversation lacks a message, so the turn can't go on there.
 				const goesOn = pump !== undefined && (await this.hasEachPrompt(ledger, promptSeq));
+				await this.anchorConfined(ledger);
 				if (goesOn) confinement.cutOff = true;
 				// First in the queue: agy can answer the close with "cancelled", which pi-extras takes as a normal end.
 				pump?.queue.push({ kind: "prompt_error", error: new Error(goesOn ? CUT_OFF_ERROR : NOT_READ_ERROR), promptSeq });
@@ -1266,7 +1267,7 @@ export class TurnCoordinator {
 	/** Whether agy recorded the newest `count` prompts of a confined session. */
 	private async hasEachPrompt({ agySessionId, confinedAnchor }: ManagedSessionLedger, count: number): Promise<boolean> {
 		const recorded = confinedAnchor && (await this.readConfinedPrompts(agySessionId, confinedAnchor.dbCheckpoint));
-		return count > 0 && recorded !== undefined && recorded.length >= count && progressWhileOurs(confinedAnchor!.progress, recorded).sent.length === 0;
+		return count > 0 && recorded !== undefined && recorded.length >= count && progressWhileOurs(confinedAnchor!.progress, recorded)?.sent.length === 0;
 	}
 
 	private async readConfinedPrompts(agySessionId: string, { steps }: SqliteDbCheckpoint): Promise<AgyPrompt[] | undefined> {
@@ -1274,15 +1275,17 @@ export class TurnCoordinator {
 		return readPromptsSince(this.currentConfig, agySessionId, steps, true);
 	}
 
-	/** Moves the anchor of a confined session to where agy is now. When its database can't be read, the anchor before stays. */
+	/** Moves the anchor of a confined session to where agy is now. When its database can't be read, or another client prompted agy, the anchor before stays. */
 	private async anchorConfined(ledger: ManagedSessionLedger): Promise<void> {
 		const { agySessionId, confinedAnchor: before } = ledger;
 		const dbCheckpoint = before && (await captureSqliteCheckpoint(this.currentConfig, agySessionId));
 		const recorded = dbCheckpoint && (await this.readConfinedPrompts(agySessionId, before.dbCheckpoint));
-		if (!recorded || ledger.confinedAnchor !== before) return;
-		const { had, sent } = progressWhileOurs(before.progress, recorded.filter(({ step }) => step < dbCheckpoint.steps));
-		// A process that ended records nothing more.
-		this.keepConfinedAnchor(ledger, { ...this.anchorOf(ledger, dbCheckpoint), dbCheckpoint, progress: { had, sent: ledger.conn.isAlive ? sent : [] } });
+		if (!before || ledger.confinedAnchor !== before) return;
+		const { isAlive } = ledger.conn;
+		const progress = recorded && (isAlive ? progressWhileOurs : progressAfterwards)(before.progress, recorded.filter(({ step }) => step < dbCheckpoint.steps));
+		const anchor = progress ? { ...this.anchorOf(ledger, dbCheckpoint), dbCheckpoint, progress } : before;
+		// A process that ended records nothing more, so a later prompt with the same text is not ours.
+		if (progress || !isAlive) this.keepConfinedAnchor(ledger, isAlive ? anchor : { ...anchor, progress: { had: anchor.progress.had, sent: [] } });
 	}
 
 	/** Fork: `this.pi` writes to main's session, and a confined session is another one. */
@@ -5510,7 +5513,7 @@ export class TurnCoordinator {
 			return;
 		}
 		const full = [...priorMessages, finalAssistantMessage];
-		if (ledger.confinedAnchor) ledger.confinedAnchor = { ...ledger.confinedAnchor, progress: answered(ledger.confinedAnchor.progress) };
+		if (ledger.confinedAnchor) this.keepConfinedAnchor(ledger, { ...ledger.confinedAnchor, progress: answered(ledger.confinedAnchor.progress) });
 		ledger.initialReplayPending = false;
 		ledger.syncedMessageCount = full.length;
 		ledger.syncedTranscriptDigest = computeTranscriptDigest(full);
