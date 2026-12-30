@@ -37,6 +37,11 @@ const hash = (value: string): string => createHash("sha256").update(value).diges
 const digests = (blocks: readonly AcpPromptBlock[]): string[] => blocks.map((block) => (block.type === "text" ? hash(block.text) : IMAGE + hash(JSON.stringify(block))));
 const digestsOf = (content: UserMessage["content"]): string => digests(convertUserMessagesToPromptBlocks([{ role: "user", content, timestamp: 0 }])).join();
 
+const textsIn = (blocks: readonly string[]): string => blocks.filter((block) => !block.startsWith(IMAGE)).join();
+/** The text of a prompt as Pi sends it, and as agy's database has it: equal for the same prompt. */
+export const sentText = (prompt: readonly AcpPromptBlock[]): string => textsIn(digests(prompt));
+export const recordedText = ({ texts }: Pick<AgyPrompt, "texts">): string => texts.map(hash).join();
+
 export const promptMark = (agySessionId: string, prompt: readonly AcpPromptBlock[], afterStep: number, early: boolean): AgyPromptMark =>
 	({ version: 1, agySessionId, blocks: digests(prompt), afterStep, ...(early ? { early } : {}) });
 
@@ -68,8 +73,7 @@ function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAn
 	const marks = branch.flatMap((entry, place) => {
 		const mark = markOf(entry, anchor.agySessionId);
 		if (!mark) return [];
-		const texts = mark.blocks.filter((block) => !block.startsWith(IMAGE)).join();
-		return [{ ...mark, texts, place, open: place > reply, isBeforeAnchor: place < sinceAt }];
+		return [{ ...mark, texts: textsIn(mark.blocks), place, open: place > reply, isBeforeAnchor: place < sinceAt }];
 	});
 	const messages = branch.flatMap((entry, place) => {
 		const content = place > reply && !leftOut.has(entry.id) ? userContentOf(entry) : undefined;
@@ -93,7 +97,7 @@ type PlacedMark = ReturnType<typeof readBranch>["marks"][number];
 function pairUp(prompts: readonly AgyPrompt[], marks: readonly PlacedMark[]) {
 	let left = marks.length;
 	return prompts.toReversed().map(({ step, texts }) => {
-		const sent = texts.map(hash).join();
+		const sent = recordedText({ texts });
 		const found = marks.slice(0, left).findLastIndex((mark) => mark.afterStep < step && mark.texts === sent);
 		if (found !== -1) left = found;
 		return { step, sent, mark: found === -1 ? undefined : marks[found] };

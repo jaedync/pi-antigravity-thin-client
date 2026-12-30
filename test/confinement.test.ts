@@ -44,7 +44,7 @@ const MODEL: Model<"antigravity-acp"> = {
 
 /**
  * Answers each prompt with the confinement, the process and the folder that served it. "HOLD" is a turn that
- * does not end, "TOOL" one that runs a tool first, and "UNREAD" a message that agy has but did not record; the file
+ * does not end, "TOOL" one that runs a tool first, and "UNREAD" a message that agy has but did not record, "REJECT" one that it refuses, "LATE" one that it records after its error; the file
  * `held` tells that agy has it. The model "slow" is never set. `recorded` has a line for each message that agy recorded.
  */
 const MOCK_AGY = `#!/usr/bin/env node
@@ -80,6 +80,8 @@ const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
+  const cancelHeld = () => { for (const held of open.splice(0)) send({ id: held, result: { stopReason: "cancelled" } }); };
+  if (method === "session/cancel") cancelHeld();
   if (id === undefined) return;
   if (method === "initialize") {
     setTimeout(() => send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } } }), Number(process.env.MOCK_INIT_MS ?? 0));
@@ -94,18 +96,31 @@ rl.on("line", (line) => {
   } else if (method === "session/set_config_option" && /slow/.test(params.value)) {
     holdOn(id);
   } else if (method === "session/close") {
-    for (const held of open.splice(0)) send({ id: held, result: { stopReason: "cancelled" } });
+    cancelHeld();
     send({ id, result: {} });
   } else if (method === "session/prompt") {
     const asked = params.prompt.map((block) => block.text).join("|");
-    if (asked.includes("UNREAD") && !asked.includes("Go on")) return holdOn(id);
-    const db = new DatabaseSync(path.join(conversations, params.sessionId + ".db"));
-    db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(...params.prompt.map((block) => block.text)));
-    db.close();
-    fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
-    if (asked === "DIE") process.exit(1);
-    const hold = /HOLD|TOOL/.test(asked) && !asked.includes("Go on");
-    if (asked.includes("TOOL")) {
+    const newest = params.prompt.at(-1).text;
+    if (newest.includes("UNREAD")) return holdOn(id);
+    const quota = () => send({ id, error: { code: -32603, message: "429 quota exhausted" } });
+    if (newest.includes("REJECT")) return quota();
+    const record = () => {
+      const db = new DatabaseSync(path.join(conversations, params.sessionId + ".db"));
+      // The client can read at this moment.
+      db.exec("PRAGMA busy_timeout = 2000");
+      db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(...params.prompt.map((block) => block.text)));
+      db.close();
+      fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
+    };
+    if (newest.includes("LATE")) {
+      setTimeout(record, 100);
+      return quota();
+    }
+    record();
+    if (newest.includes("DIE")) process.exit(1);
+    if (newest.includes("QUOTA")) return quota();
+    const hold = /HOLD|TOOL/.test(newest);
+    if (newest.includes("TOOL")) {
       const tool = { toolCallId: "tool-" + process.pid + "-" + ++toolCalls, name: "run_command", title: "true", kind: "execute", rawInput: { CommandLine: "true" } };
       send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call", status: "in_progress", ...tool } } });
       setTimeout(() => send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call_update", status: "completed", ...tool } } }), 20);
@@ -156,9 +171,9 @@ async function withCoordinator(
 		config: BridgeConfig;
 		prompt(sessionId: string, text?: string): Promise<Served>;
 		/** The same, as Pi's message: also for a turn that fails or stops for a tool. */
-		ask(sessionId: string, text: string, model?: string): Promise<AssistantMessage>;
+		ask(sessionId: string, text: string, model?: string, signal?: AbortSignal): Promise<AssistantMessage>;
 		/** A turn that stops for a tool, and the tool's result. */
-		runTool(sessionId: string): Promise<AssistantMessage>;
+		runTool(sessionId: string, text?: string): Promise<AssistantMessage>;
 		/** Waits until agy has a message that it does not answer. */
 		held(): Promise<void>;
 		/** The messages that agy recorded. */
@@ -212,12 +227,12 @@ async function withCoordinator(
 	const histories = new Map<string, Message[]>();
 	const before = new Set(confinementRegistry().sessions.keys());
 	const conversations = path.join(config.geminiDir, "antigravity-cli", "conversations");
-	const ask = async (sessionId: string, text: string, model = MODEL.id): Promise<AssistantMessage> => {
+	const ask = async (sessionId: string, text: string, model = MODEL.id, signal?: AbortSignal): Promise<AssistantMessage> => {
 		const messages: Message[] = [
 			...(histories.get(sessionId) ?? []),
 			{ role: "user", content: text, timestamp: Date.now() },
 		];
-		const answer = await current.streamSimple({ ...MODEL, id: model }, normalizeContext({ messages, tools }), { sessionId }).result();
+		const answer = await current.streamSimple({ ...MODEL, id: model }, normalizeContext({ messages, tools }), { sessionId, ...(signal ? { signal } : {}) }).result();
 		histories.set(sessionId, [...messages, answer]);
 		return answer;
 	};
@@ -240,8 +255,8 @@ async function withCoordinator(
 				return JSON.parse(reply.text) as Served;
 			},
 			ask,
-			async runTool(sessionId) {
-				const answer = await ask(sessionId, "Run a TOOL");
+			async runTool(sessionId, text = "Run a TOOL") {
+				const answer = await ask(sessionId, text);
 				const call = answer.content.find((part) => part.type === "toolCall");
 				assert.ok(answer.stopReason === "toolUse" && call?.type === "toolCall", JSON.stringify(answer));
 				await held();
@@ -250,7 +265,7 @@ async function withCoordinator(
 				return answer;
 			},
 			held,
-			recorded: () => fs.readFileSync(path.join(conversations, "recorded"), "utf8").split("\n"),
+			recorded: () => (fs.existsSync(path.join(conversations, "recorded")) ? fs.readFileSync(path.join(conversations, "recorded"), "utf8") : "").split("\n"),
 			now: () => current,
 			kill() {
 				killed.push(current);
@@ -413,7 +428,7 @@ describe("sessions that another extension confines", posix, () => {
 		});
 	});
 
-	it("opens no new conversation for a message that agy may have, when nothing tells of it", async () => {
+	it("sends no message again that agy has, when its database was locked or the message was changed", async () => {
 		for (const [what, change] of [
 			["the database was locked", undefined],
 			["a message was edited", ([, ...rest]: Message[]): Message[] => [{ role: "user", content: "edited", timestamp: 1 }, ...rest]],
@@ -431,7 +446,8 @@ describe("sessions that another extension confines", posix, () => {
 				await turn;
 				if (change) edit("child", change);
 				const next = await ask("child", "Go on");
-				assert.match(next.errorMessage ?? "", /refusing to replay earlier conversation/, what);
+				if (change) assert.match(next.errorMessage ?? "", /refusing to replay earlier conversation/, what);
+				else assert.equal(next.stopReason, "stop", next.errorMessage);
 				assert.equal(recorded().filter((text) => text.includes("request")).length, 1, what);
 			});
 		}
@@ -533,6 +549,59 @@ describe("sessions that another extension confines", posix, () => {
 			});
 		}
 	}
+
+	it("sends nothing again that agy recorded before its turn failed or was stopped", async () => {
+		for (const how of ["DIE", "QUOTA", "stopped", "stopped twice"] as const) {
+			for (const end of ["reload", "release", "kill"] as const) {
+				await withCoordinator(async ({ dir, prompt, ask, held, now, reload, kill, recorded }) => {
+					const child = confinementOf(dir);
+					const confine = (made: Confinement) => confinementRegistry().sessions.set("child", made);
+					confine(child);
+					const first = await prompt("child");
+					const sent = how === "stopped twice" ? ["HOLD one", "HOLD two"] : [how === "stopped" ? "HOLD one" : how];
+					for (const text of sent) {
+						const stop = new AbortController();
+						const turn = ask("child", text, undefined, stop.signal);
+						if (text.startsWith("HOLD")) { await held(); stop.abort(); }
+						assert.notEqual((await turn).stopReason, "stop");
+					}
+					if (end === "reload") await reload();
+					else if (end === "release") await now().releaseConfinement(child.id);
+					else kill();
+					confine(confinementOf(dir));
+					const next = await ask("child", "Go on");
+					const what = `${how}, ${end}: ${next.errorMessage}`;
+					assert.equal(next.responseId, first.agySession, what);
+					assert.deepEqual(recorded(), ["Go", ...sent, "Go on", ""], what);
+				});
+			}
+		}
+	});
+
+	it("tries a failed message again in the same conversation, also when Pi leaves the failed reply out", async () => {
+		for (const [how, turns] of [["DIE", 0], ["DIE", 1], ["QUOTA", 1]] as const) {
+			for (const end of ["", "reload", "kill"] as const) {
+				await withCoordinator(async ({ dir, ask, reload, kill, edit, recorded }) => {
+					const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
+					confine();
+					if (turns > 0) await ask("child", "Go");
+					const { responseId } = await ask("child", how);
+					edit("child", (messages) => messages.slice(0, -2));
+					if (end === "reload") await reload();
+					else if (end === "kill") kill();
+					if (end !== "") confine();
+					const again = await ask("child", how);
+					const next = await ask("child", "Go on");
+					const what = `${how}, ${turns}, ${end}: ${next.errorMessage}`;
+					assert.equal(next.stopReason, "stop", what);
+					// With nothing before the failed message there is no conversation to go on with.
+					if (turns > 0) assert.equal(again.responseId, responseId, what);
+					assert.equal(next.responseId, again.responseId, what);
+					assert.deepEqual(recorded(), [...(turns > 0 ? ["Go"] : []), how, how, "Go on", ""], what);
+				});
+			}
+		}
+	});
 
 	it("gives an instruction that agy did not read to it with the next message", async () => {
 		await withCoordinator(async ({ dir, prompt, ask, held, reload, recorded }) => {
@@ -795,6 +864,58 @@ describe("any order of starts, prompts, confinements and ends", posix, () => {
 					}
 				}
 			}, toolMode);
+		});
+	}
+});
+
+describe("any order of failures and ends of a subagent", posix, () => {
+	for (const seed of [1, 2, 3]) {
+		it(`gives agy each message once, in one conversation (seed ${seed})`, async () => {
+			await withCoordinator(async ({ dir, now, ask, held, runTool, recorded, reload, kill }) => {
+				const next = randomFrom(seed);
+				const { id } = confinementOf(dir);
+				const confine = () => confinementRegistry().sessions.set("child", { ...confinementOf(dir), id });
+				confine();
+				const steps: string[] = [];
+				const what = () => steps.join(", ");
+				let arrives: string[] = [];
+				const all = () => recorded().flatMap((line) => line.split("|"));
+				const hasRecorded = (message: string) => all().includes(message);
+				let conversation: string | undefined;
+				for (let step = 0; step < 16; step++) {
+					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "HOLD", "UNREAD", "TOOL"][next(9)]!;
+					const end = ["", "", "reload", "release", "kill"][next(5)]!;
+					const message = `${kind} ${step}`;
+					steps.push(`${message} ${end}`);
+					const waits = kind === "HOLD" || kind === "UNREAD";
+					const stop = new AbortController();
+					const turn = kind === "TOOL" ? runTool("child", message) : ask("child", message, undefined, stop.signal);
+					if (waits) await held();
+					else {
+						const { stopReason, errorMessage } = await turn;
+						if (kind === "Go") assert.equal(stopReason, "stop", `${errorMessage}; ${what()}`);
+					}
+					// Without an end of the process the user stops the turn.
+					if (waits && (end === "" || end === "kill")) stop.abort();
+					// agy records a message before the next one, and a killed Pi of this test leaves its agy, which must not write later.
+					while (kind === "LATE" && (end === "" || end === "kill") && !hasRecorded(message)) await new Promise((resolve) => setTimeout(resolve, 10));
+					if (end === "reload") await reload();
+					else if (end === "release") await now().releaseConfinement(id);
+					else if (end === "kill") kill();
+					if (end !== "") confine();
+					const answer = await turn;
+					conversation ??= answer.responseId;
+					assert.equal(answer.responseId, conversation, what());
+					arrives.push(message);
+					// A living agy that refused a message, or did not read one before the user stopped it, does not get it again.
+					if (["REJECT", "LATE", "UNREAD"].includes(kind) && end === "") arrives = arrives.filter(hasRecorded);
+				}
+				const last = await ask("child", "Go last");
+				assert.equal(last.stopReason, "stop", `${last.errorMessage}; ${what()}`);
+				const got = all();
+				for (const message of [...arrives, "Go last"]) assert.equal(got.filter((each) => each === message).length, 1, `${message}: ${got}; ${what()}`);
+				assert.equal(new Set(got).size, got.length, `${got}; ${what()}`);
+			});
 		});
 	}
 });

@@ -10,6 +10,7 @@ import {
 	type ToolMode,
 	resolveAgyConversationsDir,
 } from "../config.ts";
+import { type ConfinedProgress, startsWith, usersOf } from "./confined-progress.ts";
 import { computeTranscriptDigest, type PreloadedSqliteTurn } from "./reconcile.ts";
 import { branchAnchor } from "./branch-anchor.ts";
 import { openSqliteReadOnly } from "./sqlite-read-only.ts";
@@ -47,8 +48,10 @@ export interface AgySessionAnchor {
 	usedTokens?: number;
 	/** 可选的本地 SQLite 会话数据库检查点水位 */
 	dbCheckpoint?: SqliteDbCheckpoint;
-	/** Fork: the turn was cut off, so agy also has what it did after these messages. */
+	/** Fork: the turn was cut off, so agy also has what it did after these messages. Only the version before `progress` wrote it. */
 	cutOff?: true;
+	/** Fork, for a confined session. */
+	progress?: ConfinedProgress;
 	/** Fork: names this anchor. It is found by its place in the session tree only (branch-anchor.ts); older anchors have no name. */
 	id?: string;
 }
@@ -96,11 +99,12 @@ function isOnlyFailedOrAbortedTurns(
 	return true;
 }
 
-/** Fork: only agy's own work, with no message that agy did not get. */
-function isRestOfTurn(delta: readonly (UserMessage | AssistantMessage | ToolResultMessage)[]): boolean {
+/** Fork: only agy's own work, and no message that agy did not get, unless the anchor counts those that it got. */
+function isRestOfTurn(delta: readonly (UserMessage | AssistantMessage | ToolResultMessage)[], counts: boolean): boolean {
 	return delta.every(
 		(message) =>
 			message.role === "toolResult" ||
+			(message.role === "user" && counts) ||
 			(message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER_ID),
 	);
 }
@@ -151,14 +155,17 @@ export function findBranchAnchorForHistory(options: {
 		if (byPlace && anchor.id !== undefined) continue;
 		if (
 			anchor.messageCount === priorMessages.length &&
+			// Fork: a confined session with nothing before the request starts anew.
+			(priorMessages.length > 0 || !anchor.progress) &&
 			anchor.transcriptDigest === fullPriorDigest
 		) {
 			return { kind: "exact", anchor };
 		}
 
-		if (anchor.messageCount > 0 && anchor.messageCount < priorMessages.length) {
+		const counts = anchor.progress !== undefined && startsWith(usersOf(priorMessages), anchor.progress.had);
+		if ((anchor.messageCount > 0 || counts) && anchor.messageCount < priorMessages.length) {
 			const delta = priorMessages.slice(anchor.messageCount);
-			if (isOnlyFailedOrAbortedTurns(delta) || (anchor.cutOff && isRestOfTurn(delta))) {
+			if (isOnlyFailedOrAbortedTurns(delta) || ((anchor.cutOff || counts) && isRestOfTurn(delta, counts))) {
 				const sliceDigest = computeTranscriptDigest(priorMessages.slice(0, anchor.messageCount));
 				if (sliceDigest === anchor.transcriptDigest) {
 					return { kind: "exact", anchor };
