@@ -116,7 +116,7 @@ The `invoke_subagent` tool card names the subagent's role, model with reasoning 
 With [pi-extras](https://github.com/jaedync/pi-extras) (0.56.2 or newer), each Pi subagent on an `antigravity/…` model gets an `agy` process of its own:
 
 - It works in the subagent's folder, for example its git worktree. No other session uses the process.
-- It ends with the subagent, and at a `/reload` of Pi. Background tasks that Antigravity still has then end too. The next message to that subagent continues its conversation in a new process, as long as Pi was not restarted. A subagent that was at work during the `/reload` goes on by itself.
+- It ends with the subagent, and at a `/reload` of Pi. Background tasks that Antigravity still has then end too. The next message to that subagent continues its conversation in a new process, as long as Pi was not restarted. A subagent that was at work during the `/reload` goes on by itself. If Antigravity had not yet read the last message to it, its run fails with an error.
 - For a subagent in a git worktree, `agy` runs in the sandbox that pi-extras uses for the subagent's shell, so it can't change the checkout that the worktree came from.
 
 Antigravity has its own shell and edit tools, so to take Pi's tools away does not make a subagent read-only. For a read-only subagent, pi-extras runs the whole `agy` process in a sandbox with read-only files (Linux with `bwrap` 0.11 or newer):

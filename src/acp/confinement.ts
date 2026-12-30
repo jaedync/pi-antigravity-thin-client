@@ -27,9 +27,12 @@ import type { AcpProcessProfile } from "./process-manager.ts";
 
 export const CONFINEMENT_KEY = Symbol.for("pi-antigravity-thin-client.confinement.v1");
 
-/** What a confined session reads when a `/reload` of Pi ends its turn. pi-extras knows it by its first words, and goes on. */
+/** What a confined session reads when a `/reload` of Pi ends its turn. pi-extras knows it by its first words and by `cutOff`, and goes on. */
 export const CUT_OFF_ERROR =
 	"Antigravity stopped in the middle of its work, because Pi reloaded. Its conversation is kept: a new message goes on with it.";
+
+/** The same, when agy's conversation lacks a message of the turn: to go on there would leave that message out in silence. */
+export const NOT_READ_ERROR = "Antigravity stopped before it read the last message.";
 
 /** What agy needs beside a read-only view of the files. All paths are absolute. */
 export interface AgyNeeds {
@@ -50,6 +53,8 @@ export interface Confinement {
 	readonly cwd: string;
 	/** The session must not change the user's files, so agy never starts for it without a command around it. */
 	readonly readOnly: boolean;
+	/** Set here when a turn that agy has all messages of was cut off. The other side clears it when it goes on, so that it does so once. */
+	cutOff?: boolean;
 	/**
 	 * The command to put before agy's, and its environment. An empty command starts agy as it is, for a session
 	 * that may write. An error means that agy must not start.

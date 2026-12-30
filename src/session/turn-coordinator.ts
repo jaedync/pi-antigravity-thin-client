@@ -20,7 +20,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CustomEntry, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
-import { type Confinement, confinedAnchors, confinedProfile, CUT_OFF_ERROR, sessionConfinement } from "../acp/confinement.ts";
+import { type Confinement, confinedAnchors, confinedProfile, CUT_OFF_ERROR, NOT_READ_ERROR, sessionConfinement } from "../acp/confinement.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
@@ -381,6 +381,8 @@ interface ActiveTurnPump {
 	hasPendingSteerMessages?: () => boolean;
 	/** Incremental fallback watcher reused across watchdog and status checks when no controller watches this session. */
 	readonly fallbackWatcherRef: { current?: AgyActivityWatcher };
+	/** Fork, for a confined session: Pi's messages up to the last prompt that went to agy, and agy's prompts before this turn. */
+	confined?: { asked: ReturnType<typeof extractVisibleMessages>; readonly promptsBefore: number };
 }
 
 interface PendingGenSlicePool {
@@ -505,8 +507,6 @@ export class TurnCoordinator {
 	private readonly mirrorBroker: AgyTurnMirrorBroker;
 	private readonly ledgers = new Map<string, ManagedSessionLedger>();
 	private readonly ledgersByAgyId = new Map<string, ManagedSessionLedger>();
-	/** Fork: the messages of each confined session's last request, by its Pi session: a turn that is cut off is anchored there. */
-	private readonly confinedRequests = new Map<string, ReturnType<typeof extractVisibleMessages>>();
 	private readonly auxUpdateListeners = new Map<
 		string,
 		(update: AcpSessionUpdatePayload) => void
@@ -1211,22 +1211,22 @@ export class TurnCoordinator {
 			[...this.ledgers.values()].map(async (ledger) => {
 				const { confinement } = ledger.conn.profile;
 				if (!confinement || !chosen(confinement)) return;
-				const asked = this.confinedRequests.get(ledger.piSessionKey);
-				this.confinedRequests.delete(ledger.piSessionKey);
 				const pump = ledger.activePump;
 				if (!pump && ledger.parkedCalls.size === 0) {
 					await this.persistTurnAnchor(undefined, ledger.piSessionKey);
 					await this.teardownLedger(ledger);
 					return;
 				}
-				const { lastPromptStartStepIdx: promptStart } = ledger;
-				// Before agy recorded the prompt, its conversation lacks the message, so the turn can't go on there.
-				const recorded =
-					promptStart !== undefined &&
-					((await countUserInputStepsSince(this.currentConfig, ledger.agySessionId, promptStart + 1)) ?? 0) > 0;
-				if (recorded) pump?.queue.push({ kind: "prompt_error", error: new Error(CUT_OFF_ERROR), promptSeq: pump.promptSeq });
+				// Read before the count: a prompt that goes out meanwhile does not get the cut-off error, which is for this one.
+				const { promptSeq = 0, confined: { asked, promptsBefore = 0 } = {} } = pump ?? {};
+				const prompts = (await countUserInputStepsSince(this.currentConfig, ledger.agySessionId, 0)) ?? 0;
+				// While agy did not record each prompt of the turn, its conversation lacks a message, so the turn can't go on there.
+				const goesOn = asked !== undefined && prompts - promptsBefore >= promptSeq;
+				if (goesOn) confinement.cutOff = true;
+				// First in the queue: agy can answer the close with "cancelled", which pi-extras takes as a normal end.
+				pump?.queue.push({ kind: "prompt_error", error: new Error(goesOn ? CUT_OFF_ERROR : NOT_READ_ERROR), promptSeq });
 				await this.teardownLedger(ledger);
-				if (recorded && asked) await this.anchorCutOffTurn(ledger, asked);
+				if (goesOn) await this.anchorCutOffTurn(ledger, asked);
 			}),
 		);
 	}
@@ -1997,7 +1997,6 @@ export class TurnCoordinator {
 		const hostMcpTools = filterToolsForHostMcpBridge(declaredTools, this.currentConfig);
 		const toolsDigest = computeToolsFingerprint(hostMcpTools);
 		const visibleMessages = extractVisibleMessages(context.messages);
-		if (sessionConfinement(piSessionKey)) this.confinedRequests.set(piSessionKey, visibleMessages);
 
 		// Thin-client policy: never make up a prompt when there is no new user message
 		// and no active Antigravity turn to continue.
@@ -2082,7 +2081,8 @@ export class TurnCoordinator {
 								);
 								return;
 							}
-							writer.fail("aborted", "Request aborted by user");
+							// Fork: not the user's abort, which is handled above, so not "aborted".
+							writer.fail("error", NOT_READ_ERROR);
 							return;
 						}
 						pump.accountedOutputTokens = 0;
@@ -2110,6 +2110,7 @@ export class TurnCoordinator {
 							options,
 						);
 						if (!started) return;
+						if (pump.confined) pump.confined.asked = visibleMessages;
 						writer.ensureStarted();
 						await this.consumePumpForSingleStep(existing, pump, writer, model, options);
 						if (!existing.activePump && existing.parkedCalls.size === 0) {
@@ -4062,6 +4063,17 @@ export class TurnCoordinator {
 			lastContentChunkAtMs: 0,
 			pendingSteerYield: false,
 			fallbackWatcherRef: {},
+			...(ledger.conn.profile.confinement
+				? {
+						confined: {
+							asked: [...visibleMessagesBeforeAssistant],
+							// A conversation that can't be read now counts as one where nothing gets recorded.
+							promptsBefore:
+								(await countUserInputStepsSince(this.currentConfig, ledger.agySessionId, 0)) ??
+								(hasLocalConversationDb(this.currentConfig, ledger.agySessionId) ? Infinity : 0),
+						},
+					}
+				: {}),
 		};
 		if (!(await this.startObservedSessionPrompt(ledger, pump, outboundPayload, writer, model, options))) return;
 

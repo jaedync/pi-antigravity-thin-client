@@ -8,6 +8,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { normalizeContext, type AssistantMessage, type Message, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -41,7 +43,8 @@ const MODEL: Model<"antigravity-acp"> = {
 
 /**
  * Answers each prompt with the confinement, the process and the folder that served it. "HOLD" is a turn that
- * does not end, and "TOOL" one that runs a tool first; the file `held` tells that agy has it.
+ * does not end, "TOOL" one that runs a tool first, and "UNREAD" a message that agy has but did not record; the file
+ * `held` tells that agy has it. The model "slow" is never set. `recorded` has a line for each message that agy recorded.
  */
 const MOCK_AGY = `#!/usr/bin/env node
 import * as fs from "node:fs";
@@ -50,6 +53,12 @@ import * as readline from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 const conversations = path.join(process.argv[process.argv.indexOf("--gemini-dir") + 1], "antigravity-cli", "conversations");
 const cwds = new Map();
+let toolCalls = 0;
+const open = [];
+const holdOn = (id) => {
+  open.push(id);
+  fs.writeFileSync(path.join(conversations, "held"), "");
+};
 function saveConversation(sessionId) {
   fs.mkdirSync(conversations, { recursive: true });
   const db = new DatabaseSync(path.join(conversations, sessionId + ".db"));
@@ -80,18 +89,25 @@ rl.on("line", (line) => {
   } else if (method === "session/resume") {
     cwds.set(params.sessionId, params.cwd);
     send({ id, result: { sessionId: params.sessionId, models: { availableModels: [] }, configOptions: [] } });
+  } else if (method === "session/set_config_option" && /slow/.test(params.value)) {
+    holdOn(id);
+  } else if (method === "session/close") {
+    for (const held of open.splice(0)) send({ id: held, result: { stopReason: "cancelled" } });
+    send({ id, result: {} });
   } else if (method === "session/prompt") {
+    const asked = params.prompt.map((block) => block.text).join("|");
+    if (asked.includes("UNREAD")) return holdOn(id);
     const db = new DatabaseSync(path.join(conversations, params.sessionId + ".db"));
     db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, NULL FROM steps").run();
     db.close();
-    const asked = params.prompt.map((block) => block.text).join("|");
+    fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
     const hold = /HOLD|TOOL/.test(asked);
     if (asked.includes("TOOL")) {
-      const tool = { toolCallId: "tool-1", name: "run_command", title: "true", kind: "execute", rawInput: { CommandLine: "true" } };
+      const tool = { toolCallId: "tool-" + process.pid + "-" + ++toolCalls, name: "run_command", title: "true", kind: "execute", rawInput: { CommandLine: "true" } };
       send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call", status: "in_progress", ...tool } } });
       setTimeout(() => send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call_update", status: "completed", ...tool } } }), 20);
     }
-    if (hold) return fs.writeFileSync(path.join(conversations, "held"), "");
+    if (hold) return holdOn(id);
     const text = JSON.stringify({ asked, confined: process.env.CONFINED ?? "", pid: process.pid, agySession: params.sessionId, cwd: cwds.get(params.sessionId), startedIn: process.cwd(), args: process.argv.slice(2), token: process.env.SOME_TOKEN ?? "" });
     send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
     send({ id, result: { stopReason: "end_turn" } });
@@ -137,9 +153,13 @@ async function withCoordinator(
 		config: BridgeConfig;
 		prompt(sessionId: string, text?: string): Promise<Served>;
 		/** The same, as Pi's message: also for a turn that fails or stops for a tool. */
-		ask(sessionId: string, text: string): Promise<AssistantMessage>;
-		/** Adds what Pi puts into the session itself. */
-		add(sessionId: string, message: Message): void;
+		ask(sessionId: string, text: string, model?: string): Promise<AssistantMessage>;
+		/** A turn that stops for a tool, and the tool's result. */
+		runTool(sessionId: string): Promise<AssistantMessage>;
+		/** Waits until agy has a message that it does not answer. */
+		held(): Promise<void>;
+		/** The messages that agy recorded. */
+		recorded(): string[];
 		/** As Pi's /reload: this copy of the extension ends and the next one takes its place. */
 		reload(): Promise<void>;
 		/** The copy that runs now. */
@@ -148,11 +168,12 @@ async function withCoordinator(
 		/** What went into main's Pi session, and how often its branch was read. */
 		main: { entries: unknown[]; reads: number };
 	}) => Promise<void>,
+	toolMode: BridgeConfig["toolMode"] = DEFAULT_BRIDGE_CONFIG.toolMode,
 ): Promise<void> {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-confined-")));
 	const agyBin = path.join(dir, "mock-agy.mjs");
 	fs.writeFileSync(agyBin, MOCK_AGY, { mode: 0o755 });
-	const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, agyBin, geminiDir: path.join(dir, ".gemini") };
+	const config: BridgeConfig = { ...DEFAULT_BRIDGE_CONFIG, toolMode, agyBin, geminiDir: path.join(dir, ".gemini") };
 	const processes = new AcpProcessManager();
 	const broker = new AgyTurnMirrorBroker();
 	const main = { entries: [] as unknown[], reads: 0 };
@@ -181,14 +202,20 @@ async function withCoordinator(
 	const histories = new Map<string, Message[]>();
 	const registry = confinementRegistry();
 	const before = new Set(registry.sessions.keys());
-	const ask = async (sessionId: string, text: string): Promise<AssistantMessage> => {
+	const conversations = path.join(config.geminiDir, "antigravity-cli", "conversations");
+	const ask = async (sessionId: string, text: string, model = MODEL.id): Promise<AssistantMessage> => {
 		const messages: Message[] = [
 			...(histories.get(sessionId) ?? []),
 			{ role: "user", content: text, timestamp: Date.now() },
 		];
-		const answer = await current.streamSimple(MODEL, normalizeContext({ messages, tools }), { sessionId }).result();
+		const answer = await current.streamSimple({ ...MODEL, id: model }, normalizeContext({ messages, tools }), { sessionId }).result();
 		histories.set(sessionId, [...messages, answer]);
 		return answer;
+	};
+	const held = async (): Promise<void> => {
+		const file = path.join(conversations, "held");
+		while (!fs.existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 10));
+		fs.rmSync(file);
 	};
 	try {
 		await run({
@@ -204,7 +231,17 @@ async function withCoordinator(
 				return JSON.parse(reply.text) as Served;
 			},
 			ask,
-			add: (sessionId, message) => void histories.set(sessionId, [...(histories.get(sessionId) ?? []), message]),
+			async runTool(sessionId) {
+				const answer = await ask(sessionId, "Run a TOOL");
+				const call = answer.content.find((part) => part.type === "toolCall");
+				assert.ok(answer.stopReason === "toolUse" && call?.type === "toolCall", JSON.stringify(answer));
+				await held();
+				const result: Message = { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "done" }], isError: false, timestamp: Date.now() };
+				histories.set(sessionId, [...(histories.get(sessionId) ?? []), result]);
+				return answer;
+			},
+			held,
+			recorded: () => fs.readFileSync(path.join(conversations, "recorded"), "utf8").split("\n"),
 			now: () => current,
 			async reload() {
 				await current.dispose();
@@ -290,15 +327,16 @@ describe("sessions that another extension confines", posix, () => {
 	});
 
 	it("tells that a reload cut a turn off, and the next message goes on with it", async () => {
-		await withCoordinator(async ({ dir, ask, prompt, reload }) => {
+		await withCoordinator(async ({ dir, ask, held, prompt, reload }) => {
 			const { sessions } = confinementRegistry();
-			sessions.set("child", confinementOf(dir));
-			const held = path.join(dir, ".gemini", "antigravity-cli", "conversations", "held");
+			const child = confinementOf(dir);
+			sessions.set("child", child);
 			for (const task of ["HOLD the first turn", "HOLD a later turn"]) {
 				const turn = ask("child", task);
-				while (!fs.existsSync(held)) await new Promise((resolve) => setTimeout(resolve, 10));
-				fs.rmSync(held);
+				await held();
 				await reload();
+				assert.equal(child.cutOff, true, "pi-extras reads this, and clears it");
+				child.cutOff = false;
 				const cut = await turn;
 				assert.equal(cut.stopReason, "error");
 				assert.equal(cut.errorMessage, CUT_OFF_ERROR);
@@ -310,21 +348,79 @@ describe("sessions that another extension confines", posix, () => {
 	});
 
 	it("goes on with a turn that its confinement ended after a tool", async () => {
-		await withCoordinator(async ({ dir, coordinator, ask, add, prompt }) => {
+		await withCoordinator(async ({ dir, coordinator, runTool, prompt }) => {
 			const { sessions } = confinementRegistry();
 			const child = confinementOf(dir);
 			sessions.set("child", child);
-			const cut = await ask("child", "Run a TOOL");
-			assert.equal(cut.stopReason, "toolUse");
-			const call = cut.content.find((part) => part.type === "toolCall");
-			assert.ok(call?.type === "toolCall");
-			add("child", { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "done" }], isError: false, timestamp: Date.now() });
+			const cut = await runTool("child");
 			// pi-extras moves a child to a new session between two steps, for example after a settings change.
 			await coordinator.releaseConfinement(child.id);
 			sessions.set("child", confinementOf(dir));
 			const after = await prompt("child", "Go on");
 			assert.equal(after.agySession, cut.responseId);
 			assert.equal(after.asked, "Go on");
+		});
+	});
+
+	// pi-extras goes on by itself after CUT_OFF_ERROR, and it takes any end but an error as the end of the work.
+	for (const [tools, steps, toolMode] of [
+		[0, "as the first message", "agy-tools"],
+		[1, "after a tool", "agy-tools"],
+		[2, "after two tools", "agy-tools"],
+		[1, "after a tool", "pi-tools"],
+	] as const) {
+		for (const end of ["reload", "release"] as const) {
+			it(`never loses a new instruction ${steps} to a ${end} (${toolMode})`, async () => {
+				for (const [at, instruction, model, goesOn] of [
+					["before it", "", undefined, true],
+					["while the client sends it", "Change direction", "slow", false],
+					["before agy recorded it", "UNREAD Change direction", undefined, false],
+					["after agy recorded it", "HOLD Change direction", undefined, true],
+				] as const) {
+					if (tools === 0 && instruction === "") continue;
+					await withCoordinator(async ({ dir, now, ask, held, runTool, recorded, reload }) => {
+						const { sessions } = confinementRegistry();
+						const child = confinementOf(dir);
+						sessions.set("child", child);
+						for (let step = 0; step < tools; step++) await runTool("child");
+						const turn = instruction === "" ? undefined : ask("child", instruction, model);
+						if (turn) await held();
+						if (end === "reload") await reload();
+						else await now().releaseConfinement(child.id);
+						sessions.set("child", confinementOf(dir));
+						const cut = await turn;
+						if (cut) assert.deepEqual([at, cut.stopReason, cut.errorMessage === CUT_OFF_ERROR], [at, "error", goesOn], cut.errorMessage);
+						if (!goesOn) return;
+						const after = await ask("child", turn ? "Continue" : "Change direction");
+						assert.equal(after.stopReason, "stop", `${at}: ${after.errorMessage}`);
+						assert.ok(recorded().some((message) => message.includes("Change direction")), at);
+					}, toolMode);
+				}
+			});
+		}
+	}
+
+	it("keeps no messages of a session whose agy does not start", async () => {
+		await withCoordinator(async ({ dir, ask, forget }) => {
+			setFlagsFromString("--expose-gc");
+			const heap = (): number => {
+				runInNewContext("gc")();
+				return process.memoryUsage().heapUsed;
+			};
+			const refuse = async (count: number): Promise<void> => {
+				for (let made = 0; made < count; made++) {
+					const name = `child-${count}-${made}`;
+					confinementRegistry().sessions.set(name, confinementOf(dir, () => {
+						throw new Error("No sandbox runs here.");
+					}));
+					assert.equal((await ask(name, Buffer.alloc(1_000_000, "x").toString())).stopReason, "error");
+					forget(name);
+				}
+			};
+			await refuse(2);
+			const before = heap();
+			await refuse(20);
+			assert.ok(heap() - before < 5_000_000, `${heap() - before} bytes stay`);
 		});
 	});
 
@@ -467,9 +563,9 @@ function randomFrom(seed: number): (below: number) => number {
 }
 
 describe("any order of starts, prompts, confinements and ends", posix, () => {
-	for (const seed of [1, 2, 5]) {
+	for (const [seed, toolMode] of [[1, "pi-tools"], [2, "agy-tools"], [5, "agy-tools"]] as const) {
 		it(`never lets a subagent share a process or a folder with main or another one, or lose its conversation (seed ${seed})`, async () => {
-			await withCoordinator(async ({ dir, now: coordinator, ask, prompt, forget: forgetHistory, reload }) => {
+			await withCoordinator(async ({ dir, now: coordinator, ask, held, runTool, recorded, prompt, forget: forgetHistory, reload }) => {
 				const next = randomFrom(seed);
 				const { sessions } = confinementRegistry();
 				const names = ["a", "b", "c"].map((name) => `${name}-${seed}`);
@@ -480,7 +576,6 @@ describe("any order of starts, prompts, confinements and ends", posix, () => {
 					forgetHistory(name);
 					conversationOf.delete(name);
 				};
-				const held = path.join(dir, ".gemini", "antigravity-cli", "conversations", "held");
 				// Each subagent has its folder; the first two write, each in a worktree of its own.
 				const folderOf = (name: string) => path.join(dir, name);
 				for (const name of names) fs.mkdirSync(folderOf(name));
@@ -515,13 +610,21 @@ describe("any order of starts, prompts, confinements and ends", posix, () => {
 					else if (action === "cut off") {
 						const { id } = sessions.get(name) ?? {};
 						if (id === undefined) continue;
-						const turn = ask(name, "HOLD");
-						while (!fs.existsSync(held)) await new Promise((resolve) => setTimeout(resolve, 10));
-						fs.rmSync(held);
+						for (let tools = next(3); tools > 0; tools--) conversationOf.set(name, (await runTool(name)).responseId ?? "");
+						const [instruction, model] = [["HOLD"], ["UNREAD"], ["Go", "slow"]][next(3)];
+						steps.push(instruction);
+						const turn = ask(name, `${instruction} ${step}`, model);
+						await held();
 						if (next(2) === 0) await reloadAll();
 						else await coordinator().releaseConfinement(id);
-						const { errorMessage, responseId = "" } = await turn;
-						assert.equal(errorMessage, CUT_OFF_ERROR, steps.join(", "));
+						const { stopReason, errorMessage, responseId = "" } = await turn;
+						assert.equal(stopReason, "error", steps.join(", "));
+						assert.equal(errorMessage === CUT_OFF_ERROR, instruction === "HOLD", steps.join(", "));
+						if (instruction !== "HOLD") {
+							forget(name);
+							continue;
+						}
+						assert.ok(recorded().includes(`HOLD ${step}`), steps.join(", "));
 						assert.equal(responseId, conversationOf.get(name) ?? responseId, steps.join(", "));
 						conversationOf.set(name, responseId);
 						check(name, await prompt(name, "Go on"));
@@ -541,7 +644,7 @@ describe("any order of starts, prompts, confinements and ends", posix, () => {
 						forget(name);
 					}
 				}
-			});
+			}, toolMode);
 		});
 	}
 });
