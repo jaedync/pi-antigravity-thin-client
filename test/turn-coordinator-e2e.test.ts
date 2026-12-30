@@ -4835,9 +4835,9 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 	});
 
 	/** A real Pi session on a mock agy. `show` is what a request keeps of the session's messages. */
-	function longSession(label: string, show: (message: Message) => boolean = () => true) {
+	function longSession(label: string, show: (message: Message) => boolean = () => true, lazyConversationDb = false) {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), `pi-agy-thin-${label}-`));
-		const config = { ...DEFAULT_BRIDGE_CONFIG, agyBin: writeMockAgyExecutable(root, { seedTemplateDbOnNew: true }), geminiDir: path.join(root, ".gemini") };
+		const config = { ...DEFAULT_BRIDGE_CONFIG, agyBin: writeMockAgyExecutable(root, { seedTemplateDbOnNew: true, lazyConversationDb }), geminiDir: path.join(root, ".gemini") };
 		const callsLog = path.join(root, "mock-calls.log");
 		const session = SessionManager.inMemory(root);
 		const id = session.getSessionId();
@@ -4861,11 +4861,11 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			try { db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?), (?, 15, 3, NULL)").run(steps++, promptStep(...texts), steps++); } finally { db.close(); }
 		};
 		/** One prompt up to agy's reply: what went to agy and the ACP methods used. Pi's session has only the prompt. */
-		const send = async (content: string, arrives = true) => {
+		const send = async (content: string, arrives = true, signal?: AbortSignal) => {
 			fs.rmSync(callsLog, { force: true });
 			session.appendMessage({ role: "user", content, timestamp: 1 });
 			const sent: unknown[] = [];
-			const reply = await running.coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: seen().filter(show), tools: running.tools }), { sessionId: id, onPayload: (payload) => { sent.push(payload); } }).result();
+			const reply = await running.coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: seen().filter(show), tools: running.tools }), { sessionId: id, ...(signal ? { signal } : {}), onPayload: (payload) => { sent.push(payload); } }).result();
 			if (reply.stopReason !== "error") {
 				if (steps === 0) agySessionId = reply.responseId ?? "";
 				if (arrives) agyGets(...sent.flatMap((payload) => promptOf(payload) as { text: string }[]).map(({ text }) => text));
@@ -4882,7 +4882,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		};
 		return {
 			session, seen, send, ask, persist,
-			dbFile,
+			dbFile, agyGets,
 			whileLocked: async <T>(run: () => Promise<T>): Promise<T> => {
 				const db = new DatabaseSync(dbFile());
 				db.exec("BEGIN EXCLUSIVE");
@@ -5172,6 +5172,129 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 				t.reattaches(await t.ask("FOLLOWUP_MSG:after the restart"), "FOLLOWUP_MSG:after the restart");
 			} finally { await t.end(); }
 		}
+	});
+
+	it("goes on when agy wrote a prompt to its database only after the turn's anchor, live and after a restart", async () => {
+		for (const restart of [false, true]) {
+			const t = longSession(`late-${restart}`);
+			try {
+				await t.ask("FOLLOWUP_MSG:first");
+				t.session.appendMessage((await t.send("FOLLOWUP_MSG:late", false)).reply);
+				await t.persist();
+				t.agyGets("FOLLOWUP_MSG:late");
+				if (restart) await t.restart();
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.deepEqual(next.prompts, [[{ type: "text", text: "FOLLOWUP_MSG:next" }]], next.reply.errorMessage);
+				await t.restart();
+				t.reattaches(await t.ask("FOLLOWUP_MSG:last"), "FOLLOWUP_MSG:last");
+				t.othersPrompt();
+				t.isRefused(await t.send("FOLLOWUP_MSG:refused"), /got further prompts after it/);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("keeps messages that wait when it trims after a failed turn", async () => {
+		for (const retries of [false, true]) {
+			const t = longSession(`trim-failed-${retries}`);
+			try {
+				const first = await t.ask("FOLLOWUP_MSG:first");
+				for (let i = 0; i < 299; i++) {
+					t.session.appendMessage({ role: "user", content: "past", timestamp: 1 });
+					t.session.appendMessage(first.reply);
+				}
+				await t.persist();
+				const waiting = Array.from({ length: 200 }, (_, i) => `waits ${i}`);
+				t.session.appendCustomMessageEntry("postbox", waiting[0]!, true);
+				for (const content of waiting.slice(1)) t.session.appendMessage({ role: "user", content, timestamp: 1 });
+				await t.restart();
+				t.failResume(true);
+				const failed = await t.ask("FOLLOWUP_MSG:failed");
+				t.isTriedAgain(failed);
+				const reply = t.session.getLeafId();
+				t.failResume(false);
+				const plan = trimNow(t.session.getBranch(), t.session.buildSessionProjection().entries);
+				assert.ok(plan && reply);
+				t.session.appendCompaction(plan.summary, plan.firstKeptEntryId, 1, plan.details, true);
+				if (retries) t.session.appendContextEdit(reply, null);
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.deepEqual((next.prompts[0] as { text: string }[]).map(({ text }) => text), [...waiting, "FOLLOWUP_MSG:failed", "FOLLOWUP_MSG:next"]);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("sends a message with the next one when its turn is the first after an update from a version without marks and failed", async () => {
+		const t = longSession("legacy-failed");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			for (const entry of t.session.getEntries()) if (entry.type === "custom" && entry.customType === AGY_PROMPT_CUSTOM_TYPE) entry.customType = "gone";
+			await t.restart();
+			t.failResume(true);
+			t.isTriedAgain(await t.ask("FOLLOWUP_MSG:did not get out"));
+			t.failResume(false);
+			const next = await t.ask("FOLLOWUP_MSG:next");
+			assert.deepEqual(next.prompts, [["did not get out", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
+		} finally { await t.end(); }
+	});
+
+	it("opens no new conversation for messages that agy has, when the first turn failed and then a message was edited", async () => {
+		const t = longSession("first-edited");
+		try {
+			const first = await t.send("FOLLOWUP_MSG:first");
+			t.session.appendMessage({ ...first.reply, content: [], stopReason: "error", errorMessage: "503 overloaded" });
+			await t.persist();
+			await t.restart();
+			t.session.appendContextEdit(t.session.getEntries()[0]!.id, { content: "FOLLOWUP_MSG:edited" });
+			t.isRefused(await t.send("FOLLOWUP_MSG:next"), /refusing to replay earlier conversation/);
+		} finally { await t.end(); }
+	});
+
+	it("goes on when the first turn was stopped before its prompt went out and agy has no database yet", async () => {
+		const t = longSession("stopped-first", undefined, true);
+		try {
+			const stop = new AbortController();
+			const { appendCustomEntry } = t.session;
+			t.session.appendCustomEntry = function (...args) { stop.abort(); return appendCustomEntry.apply(this, args); };
+			const first = await t.send("FOLLOWUP_MSG:first", false, stop.signal);
+			t.session.appendCustomEntry = appendCustomEntry;
+			assert.equal(first.reply.stopReason, "aborted");
+			assert.ok(!first.methods.includes("session/prompt"), first.methods.join(","));
+			t.session.appendMessage({ ...first.reply, content: [] });
+			await t.restart();
+			const next = await t.send("FOLLOWUP_MSG:next", false);
+			assert.deepEqual(next.prompts, [["first", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))], next.reply.errorMessage);
+		} finally { await t.end(); }
+	});
+
+	it("sends an extension's message that waits as it is now, once", async () => {
+		for (const arrived of [false, true]) {
+			const t = longSession(`notice-${arrived}`);
+			try {
+				await t.ask("FOLLOWUP_MSG:first");
+				const notice = t.session.appendCustomMessageEntry("notice", "old", true);
+				t.session.appendContextEdit(notice, { content: "edited before" });
+				if (arrived) t.session.appendMessage({ ...(await t.send("FOLLOWUP_MSG:failed")).reply, stopReason: "error", content: [], errorMessage: "503 overloaded" });
+				await t.restart();
+				if (!arrived) {
+					t.failResume(true);
+					t.isTriedAgain(await t.ask("FOLLOWUP_MSG:failed"));
+					t.failResume(false);
+				}
+				t.session.appendContextEdit(notice, { content: "updated" });
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.deepEqual((next.prompts[0] as { text: string }[]).map(({ text }) => text), arrived ? ["FOLLOWUP_MSG:next"] : ["updated", "FOLLOWUP_MSG:failed", "FOLLOWUP_MSG:next"]);
+			} finally { await t.end(); }
+		}
+	});
+
+	it("sends a message that another provider failed to answer with the next one, as each model of Pi gets it", async () => {
+		const t = longSession("other-provider");
+		try {
+			const { reply } = await t.ask("FOLLOWUP_MSG:first");
+			t.session.appendMessage({ role: "user", content: "FOLLOWUP_MSG:to another one", timestamp: 1 });
+			t.session.appendMessage({ ...reply, provider: "anthropic", content: [], stopReason: "error", errorMessage: "503 overloaded" });
+			const next = await t.ask("FOLLOWUP_MSG:next");
+			assert.deepEqual(next.prompts, [["to another one", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
+		} finally { await t.end(); }
 	});
 
 	it("goes on after a message that starts with a byte-order mark", async () => {

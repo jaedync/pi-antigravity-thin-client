@@ -19,7 +19,7 @@ import {
 	type Usage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
-import type { CustomEntry, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
 import { type Confinement, confinedAnchors, confinedProfile, CUT_OFF_ERROR, NOT_READ_ERROR, sessionConfinement } from "../acp/confinement.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
@@ -119,8 +119,8 @@ import {
 } from "./checkpoint-sync.ts";
 import { checkAgyConversationSinceAnchor, countUserInputStepsSince, hasSteps, readPromptsSince } from "./agy-resume.ts";
 import { isAgyOwnedMirrorStep } from "./aborted-agy-turn.ts";
-import { branchAnchor } from "./branch-anchor.ts";
-import { AGY_PROMPT_CUSTOM_TYPE, promptMark, unsentMessages } from "./prompt-mark.ts";
+import { anchorIn, branchAnchor } from "./branch-anchor.ts";
+import { AGY_PROMPT_CUSTOM_TYPE, hasMark, promptMark, unsentMessages } from "./prompt-mark.ts";
 import {
 	ANTIGRAVITY_QUOTA_EXCEEDED_PREFIX,
 	classifyAntigravityTurnOutcome,
@@ -1272,6 +1272,22 @@ export class TurnCoordinator {
 		});
 	}
 
+	/**
+	 * Fork: whether agy may have a message of this branch. Also with an anchor that an edit made useless: its
+	 * conversation has the messages all the same. One that is not there had none when no prompt went out to it.
+	 */
+	private async mayHaveMessages(branch: readonly SessionEntry[]): Promise<boolean> {
+		const anchor = branch.map(anchorIn).findLast((each) => each !== undefined);
+		if (!anchor) return false;
+		return (await hasSteps(this.currentConfig, anchor.agySessionId)) ?? (anchor.dbCheckpoint?.steps !== 0 || hasMark(branch, anchor.agySessionId));
+	}
+
+	/** Fork: Pi's `turn_end` is only for main's session. With an anchor after each turn a subagent also goes on after a kill. */
+	private async anchorConfinedTurn(piSessionId: string | undefined): Promise<void> {
+		const ledger = piSessionId === undefined ? undefined : this.ledgers.get(piSessionId);
+		if (ledger?.conn.profile.confinement) await this.persistTurnAnchor(undefined, piSessionId);
+	}
+
 	/** Fork: `this.pi` writes to main's session, and a confined session is another one. */
 	private keepConfinedAnchor(ledger: ManagedSessionLedger, anchor: AgySessionAnchor): void {
 		try {
@@ -1705,16 +1721,17 @@ export class TurnCoordinator {
 
 		this.activeStreamSteps++;
 		void this.runStreamStep(writer, model, context, options)
+			.finally(() => {
+				this.activeStreamSteps--;
+				signal?.removeEventListener("abort", onImmediateAbort);
+			})
+			.then(() => this.anchorConfinedTurn(options?.sessionId))
 			.catch((error) => {
 				if (!writer.isTerminated) {
 					const isAborted = Boolean(signal?.aborted);
 					const msg = error instanceof Error ? error.message : String(error);
 					writer.fail(isAborted ? "aborted" : "error", msg);
 				}
-			})
-			.finally(() => {
-				this.activeStreamSteps--;
-				signal?.removeEventListener("abort", onImmediateAbort);
 			});
 
 		return writer.stream;
@@ -3506,8 +3523,8 @@ export class TurnCoordinator {
 			const branchEntries = confinement
 				? confinedAnchor ? [anchorEntry(confinedAnchor)] : []
 				: session?.getSessionId?.() === params.piSessionKey ? (session.getBranch?.() ?? []) : [];
-			const ofBranch = confinement ? undefined : branchAnchor(branchEntries)?.anchor;
-			const mayHaveMessages = ofBranch !== undefined && (await hasSteps(this.currentConfig, ofBranch.agySessionId)) !== false;
+			const isOfAnchor = !confinedAnchor || computeTranscriptDigest(params.visibleMessages.slice(0, confinedAnchor.messageCount)) === confinedAnchor.transcriptDigest;
+			const mayHaveMessages = isOfAnchor && (await this.mayHaveMessages(branchEntries));
 			let anchorMatch =
 				!params.skipAnchorRestore && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({

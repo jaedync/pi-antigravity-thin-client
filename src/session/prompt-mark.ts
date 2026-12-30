@@ -46,6 +46,9 @@ function markOf(entry: SessionEntry, agySessionId: string): AgyPromptMark | unde
 	return mark?.version === 1 && mark.agySessionId === agySessionId ? mark : undefined;
 }
 
+/** Whether a prompt went out to this agy conversation. */
+export const hasMark = (branch: readonly SessionEntry[], agySessionId: string): boolean => branch.some((entry) => markOf(entry, agySessionId) !== undefined);
+
 function userContentOf(entry: SessionEntry): UserMessage["content"] | undefined {
 	if (entry.type === "custom_message") return entry.content;
 	return entry.type === "message" && entry.message.role === "user" ? entry.message.content : undefined;
@@ -59,20 +62,28 @@ function userContentOf(entry: SessionEntry): UserMessage["content"] | undefined 
 function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAnchor) {
 	// Pi leaves out a failed reply before it tries again, and an extension a message of its own.
 	const leftOut = new Set(branch.flatMap((entry) => (entry.type === "context_edit" && entry.replacement === null ? [entry.targetId] : [])));
+	const sinceAt = branch.length - since.length;
+	const checkpoint = anchor.dbCheckpoint?.steps;
 	const reply = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant" && !isFailedReply(entry.message) && !leftOut.has(entry.id));
 	const marks = branch.flatMap((entry, place) => {
-		const mark = place > reply || place >= branch.length - since.length ? markOf(entry, anchor.agySessionId) : undefined;
-		return mark ? [{ ...mark, place, open: place > reply }] : [];
+		const mark = markOf(entry, anchor.agySessionId);
+		// Agy can write a prompt only after the turn's anchor: then the anchor's checkpoint is without it.
+		const isNew = place > reply || place >= sinceAt || (mark && checkpoint !== undefined && mark.afterStep + 1 >= checkpoint);
+		return mark && isNew ? [{ ...mark, place, open: place > reply }] : [];
 	});
 	const messages = branch.flatMap((entry, place) => {
 		const content = place > reply && !leftOut.has(entry.id) ? userContentOf(entry) : undefined;
-		return content === undefined ? [] : [{ place, blocks: digestsOf(content) }];
+		if (content === undefined) return [];
+		// An extension can edit a message of its own; agy may have the text from before an edit.
+		const texts = [content, ...branch.flatMap((edit) => (edit.type === "context_edit" && edit.targetId === entry.id && edit.replacement ? [edit.replacement.content as UserMessage["content"]] : []))].map(digestsOf);
+		return [{ place, blocks: texts.at(-1)!, texts }];
 	});
-	// Nothing tells whether agy has a message from before the first mark: an older version, which wrote none, sent it.
+	// Agy's database tells what it got after the anchor. Nothing tells it of a message from before both the
+	// anchor and the first mark: an older version, which wrote none, sent it.
 	const firstAt = branch.findIndex((entry) => markOf(entry, anchor.agySessionId));
 	const first = firstAt === -1 ? undefined : markOf(branch[firstAt]!, anchor.agySessionId);
 	const isRecorded = (message: (typeof messages)[number] | undefined): boolean =>
-		message !== undefined && first !== undefined && (message.place > firstAt || first.blocks.join().includes(message.blocks));
+		message !== undefined && ((checkpoint !== undefined && message.place >= sinceAt) || (first !== undefined && (message.place > firstAt || message.texts.some((text) => first.blocks.join().includes(text)))));
 	return { marks, messages, isRecorded };
 }
 
@@ -112,7 +123,7 @@ export async function unsentMessages(
 		const one = same === -1 ? undefined : messages.splice(same, 1)[0];
 		const cameEarly = one !== undefined && steers.includes(one);
 		if (!trailing.includes(message) && !isRecorded(one)) return false;
-		return !cameEarly && !arrived.some((mark) => mark.blocks.join().includes(blocks) && (!one || mark.place > one.place));
+		return !cameEarly && !arrived.some((mark) => (one?.texts ?? [blocks]).some((text) => mark.blocks.join().includes(text)) && (!one || mark.place > one.place));
 	});
 	return unsent.length > 0 ? unsent.toReversed() : trailing;
 }

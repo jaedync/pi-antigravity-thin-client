@@ -163,6 +163,8 @@ async function withCoordinator(
 		recorded(): string[];
 		/** As Pi's /reload: this copy of the extension ends and the next one takes its place. */
 		reload(): Promise<void>;
+		/** Pi is killed, and the next one starts: nothing in memory is left. */
+		kill(): void;
 		/** The copy that runs now. */
 		now(): TurnCoordinator;
 		forget(sessionId: string): void;
@@ -201,6 +203,7 @@ async function withCoordinator(
 	};
 	const coordinator = start(processes);
 	let current = coordinator;
+	const killed: TurnCoordinator[] = [];
 	const tools = createAgyMirrorToolDefinitions(broker).map(({ name, description, parameters }) => ({ name, description, parameters }));
 	const histories = new Map<string, Message[]>();
 	const before = new Set(confinementRegistry().sessions.keys());
@@ -245,6 +248,11 @@ async function withCoordinator(
 			held,
 			recorded: () => fs.readFileSync(path.join(conversations, "recorded"), "utf8").split("\n"),
 			now: () => current,
+			kill() {
+				killed.push(current);
+				Reflect.deleteProperty(globalThis, CONFINEMENT_KEY);
+				current = start(new AcpProcessManager());
+			},
 			async reload() {
 				await current.dispose();
 				current = start(new AcpProcessManager());
@@ -253,13 +261,19 @@ async function withCoordinator(
 			main,
 		});
 	} finally {
-		await current.dispose();
+		for (const each of [...killed, current]) await each.dispose();
 		const { sessions } = confinementRegistry();
 		for (const key of sessions.keys()) if (!before.has(key)) sessions.delete(key);
 		if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = agentDir;
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+}
+
+/** The anchor goes into its file right after the turn, and a kill can come only later. */
+async function anchored(dir: string, sessionId: string, steps: number): Promise<void> {
+	const file = path.join(dir, "agent", "cache", "antigravity-live-work", `${sessionId}.anchor.json`);
+	while (!fs.existsSync(file) || JSON.parse(fs.readFileSync(file, "utf8")).dbCheckpoint?.steps !== steps) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 describe("sessions that another extension confines", posix, () => {
@@ -347,16 +361,38 @@ describe("sessions that another extension confines", posix, () => {
 		});
 	});
 
-	it("goes on with a conversation after Pi started again", async () => {
-		await withCoordinator(async ({ dir, prompt, reload }) => {
-			confinementRegistry().sessions.set("child", confinementOf(dir));
-			const before = await prompt("child");
+	it("goes on with a conversation after Pi started again, also when it was killed", async () => {
+		await withCoordinator(async ({ dir, prompt, reload, kill }) => {
+			const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
+			confine();
+			const first = await prompt("child");
+			const goesOn = async (text: string) => {
+				confine();
+				const next = await prompt("child", text);
+				assert.equal(next.agySession, first.agySession);
+				assert.equal(next.asked, text, "agy gets the new message alone");
+			};
 			await reload();
 			Reflect.deleteProperty(globalThis, CONFINEMENT_KEY);
+			await goesOn("Go on");
+			await anchored(dir, "child", 3);
+			kill();
+			await goesOn("And on");
+		});
+	});
+
+	it("opens no new conversation for a message that agy got, when its conversation is gone", async () => {
+		await withCoordinator(async ({ dir, config, ask, held, reload, recorded }) => {
 			confinementRegistry().sessions.set("child", confinementOf(dir));
-			const after = await prompt("child", "Go on");
-			assert.equal(after.agySession, before.agySession);
-			assert.equal(after.asked, "Go on", "agy gets the new message alone");
+			const turn = ask("child", "HOLD first request");
+			await held();
+			await reload();
+			const { errorMessage, responseId } = await turn;
+			assert.equal(errorMessage, CUT_OFF_ERROR);
+			fs.rmSync(path.join(config.geminiDir, "antigravity-cli", "conversations", `${responseId}.db`));
+			const next = await ask("child", "Go on");
+			assert.match(next.errorMessage ?? "", /refusing to replay earlier conversation/);
+			assert.equal(recorded().filter((text) => text.includes("first request")).length, 1);
 		});
 	});
 

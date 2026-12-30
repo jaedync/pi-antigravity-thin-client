@@ -1,5 +1,6 @@
 import { type CompactionEntryDraft, convertToLlm, type ProjectedSessionEntry, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { branchAnchor, type TrimDetails } from "./branch-anchor.ts";
+import { isFailedReply } from "../thin-client-policy.ts";
 import { extractVisibleMessages } from "./reconcile.ts";
 
 /**
@@ -29,10 +30,10 @@ interface Shown {
 	readonly message: VisibleMessage;
 }
 
-/** What a request shows up to agy's last reply, with the entry that each message is from. What comes after it can wait for the next prompt, so it is not cut. */
+/** What a request shows up to agy's last reply that did not fail, with the entry that each message is from. What comes after it can wait for the next prompt, so it is not cut. */
 function shownToAgy(entries: readonly ProjectedSessionEntry[]): Shown[] {
 	const shown = entries.flatMap(({ sourceEntry, messages }) => extractVisibleMessages(convertToLlm(messages)).map((message) => ({ entry: sourceEntry, message })));
-	return shown.slice(0, shown.findLastIndex(({ message }) => message.role === "assistant") + 1);
+	return shown.slice(0, shown.findLastIndex(({ message }) => message.role === "assistant" && !isFailedReply(message)) + 1);
 }
 
 /** The entry to keep from: a prompt, or in a very long turn any message but a tool result, whose call would be gone. */
