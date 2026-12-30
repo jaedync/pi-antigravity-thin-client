@@ -22,6 +22,7 @@ import {
 	type AgyNeeds,
 	type Confinement,
 } from "../src/acp/confinement.ts";
+import { promptStep } from "./agy-prompt-step.ts";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
 import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
@@ -44,7 +45,7 @@ const MODEL: Model<"antigravity-acp"> = {
 
 /**
  * Answers each prompt with the confinement, the process and the folder that served it. "HOLD" is a turn that
- * does not end, "TOOL" one that runs a tool first, and "UNREAD" a message that agy has but did not record, "REJECT" one that it refuses, "LATE" one that it records after its error; the file
+ * does not end, "TOOL" one that runs a tool first, and "UNREAD" a message that agy has but did not record, "REJECT" one that it refuses, "LATE" one that it records after its error, "LAG" one after its reply; the file
  * `held` tells that agy has it. The model "slow" is never set. `recorded` has a line for each message that agy recorded.
  */
 const MOCK_AGY = `#!/usr/bin/env node
@@ -112,11 +113,9 @@ rl.on("line", (line) => {
       db.close();
       fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
     };
-    if (newest.includes("LATE")) {
-      setTimeout(record, 100);
-      return quota();
-    }
-    record();
+    if (/LATE|LAG/.test(newest)) setTimeout(record, 100);
+    else record();
+    if (newest.includes("LATE")) return quota();
     if (newest.includes("DIE")) process.exit(1);
     if (newest.includes("QUOTA")) return quota();
     const hold = /HOLD|TOOL/.test(newest);
@@ -578,6 +577,24 @@ describe("sessions that another extension confines", posix, () => {
 		}
 	});
 
+	it("does not go on after another client prompted the conversation, also with the text of a message that agy refused", async () => {
+		for (const foreign of [["Other client: start a job", "REJECT Continue"], ["REJECT Continue"]]) {
+			await withCoordinator(async ({ dir, config, now, ask, recorded }) => {
+				const child = confinementOf(dir);
+				confinementRegistry().sessions.set("child", child);
+				const { responseId } = await ask("child", "Go");
+				await ask("child", "REJECT Continue");
+				await now().releaseConfinement(child.id);
+				const db = new DatabaseSync(path.join(config.geminiDir, "antigravity-cli", "conversations", `${responseId}.db`));
+				for (const text of foreign) db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(text));
+				db.close();
+				confinementRegistry().sessions.set("child", confinementOf(dir));
+				assert.match((await ask("child", "Go on")).errorMessage ?? "", /got further prompts after it/, foreign.join());
+				assert.deepEqual(recorded(), ["Go", ""]);
+			});
+		}
+	});
+
 	it("tries a failed message again in the same conversation, also when Pi leaves the failed reply out", async () => {
 		for (const [how, turns] of [["DIE", 0], ["DIE", 1], ["QUOTA", 1]] as const) {
 			for (const end of ["", "reload", "kill"] as const) {
@@ -883,7 +900,7 @@ describe("any order of failures and ends of a subagent", posix, () => {
 				const hasRecorded = (message: string) => all().includes(message);
 				let conversation: string | undefined;
 				for (let step = 0; step < 16; step++) {
-					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "HOLD", "UNREAD", "TOOL"][next(9)]!;
+					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "LAG", "HOLD", "UNREAD", "TOOL"][next(10)]!;
 					const end = ["", "", "reload", "release", "kill"][next(5)]!;
 					const message = `${kind} ${step}`;
 					steps.push(`${message} ${end}`);
@@ -898,7 +915,7 @@ describe("any order of failures and ends of a subagent", posix, () => {
 					// Without an end of the process the user stops the turn.
 					if (waits && (end === "" || end === "kill")) stop.abort();
 					// agy records a message before the next one, and a killed Pi of this test leaves its agy, which must not write later.
-					while (kind === "LATE" && (end === "" || end === "kill") && !hasRecorded(message)) await new Promise((resolve) => setTimeout(resolve, 10));
+					while (kind.startsWith("LA") && (end === "" || end === "kill") && !hasRecorded(message)) await new Promise((resolve) => setTimeout(resolve, 10));
 					if (end === "reload") await reload();
 					else if (end === "release") await now().releaseConfinement(id);
 					else if (end === "kill") kill();
@@ -908,7 +925,8 @@ describe("any order of failures and ends of a subagent", posix, () => {
 					assert.equal(answer.responseId, conversation, what());
 					arrives.push(message);
 					// A living agy that refused a message, or did not read one before the user stopped it, does not get it again.
-					if (["REJECT", "LATE", "UNREAD"].includes(kind) && end === "") arrives = arrives.filter(hasRecorded);
+					// Neither does one that answered it, also when it ended before it recorded the message.
+					if (kind === "LAG" || (["REJECT", "LATE", "UNREAD"].includes(kind) && end === "")) arrives = arrives.filter(hasRecorded);
 				}
 				const last = await ask("child", "Go last");
 				assert.equal(last.stopReason, "stop", `${last.errorMessage}; ${what()}`);

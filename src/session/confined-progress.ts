@@ -37,15 +37,33 @@ export const startsWith = (users: readonly UserMessage[], { count, digest }: Fir
 export const withPrompt = ({ had, sent }: ConfinedProgress, prompt: readonly AcpPromptBlock[], has: FirstMessages): ConfinedProgress =>
 	({ had, sent: [...sent, { text: sentText(prompt), has }] });
 
+/** agy answered the newest prompt, so it has all messages, also when its database is behind. */
+export function answered({ had, sent }: ConfinedProgress): ConfinedProgress {
+	const has = sent.at(-1)?.has ?? had;
+	return { had: has, sent: sent.map(({ text }) => ({ text, has })) };
+}
+
+const placeOf = (sent: readonly SentPrompt[], prompt: AgyPrompt): number => sent.findLastIndex(({ text }) => text === recordedText(prompt));
+
 /**
  * The progress at a later checkpoint. `recorded`: the prompts that agy's database got between the two, oldest first.
- * Undefined when the newest one is not one that went out. `isOurs`: only this Pi can have sent it, so without the same
- * text their number tells which one it is.
+ * While the process of this session writes there, all of them are ours.
  */
-export function progressAfter({ had, sent }: ConfinedProgress, recorded: readonly AgyPrompt[], isOurs = false): ConfinedProgress | undefined {
+export function progressWhileOurs({ had, sent }: ConfinedProgress, recorded: readonly AgyPrompt[]): ConfinedProgress {
 	if (recorded.length === 0) return { had, sent };
-	const places = recorded.map((prompt) => sent.findLastIndex(({ text }) => text === recordedText(prompt)));
-	const at = places.at(-1) !== -1 ? Math.max(...places) : isOurs ? recorded.length - 1 : -1;
-	const last = sent[at];
-	return last && { had: last.has, sent: sent.slice(at + 1) };
+	const known = Math.max(...recorded.map((prompt) => placeOf(sent, prompt)));
+	// Without the same text their number tells which one is the newest.
+	const at = known === -1 ? Math.min(recorded.length, sent.length) - 1 : known;
+	return { had: sent[at]?.has ?? had, sent: sent.slice(at + 1) };
+}
+
+/** The same after the process ended. Undefined when another client prompted agy: one of the prompts is not the next one that went out. */
+export function progressAfterwards({ had, sent }: ConfinedProgress, recorded: readonly AgyPrompt[]): ConfinedProgress | undefined {
+	let left = sent;
+	for (const prompt of recorded.toReversed()) {
+		const at = placeOf(left, prompt);
+		if (at === -1) return undefined;
+		left = left.slice(0, at);
+	}
+	return progressWhileOurs({ had, sent }, recorded);
 }
