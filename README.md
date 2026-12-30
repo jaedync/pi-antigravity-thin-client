@@ -2,7 +2,16 @@
 
 Use Google Antigravity in [Pi](https://pi.dev) as a thin client. Antigravity (`agy acp`) stays the agent: it owns its sign-in, system prompt, tools, agent loop and conversation history. Pi is the frontend: it forwards prompts and shows what Antigravity does, including the work it does in the background between turns.
 
-This is a fork of [onprs/Pi-Antigravity-Bridge](https://github.com/onprs/Pi-Antigravity-Bridge) (`pi-antigravity-bridge` on npm). The fork removes everything that turns Antigravity into a raw model proxy for Pi's own agent loop or modifies Antigravity's local databases, and adds a display for Antigravity's background tasks, its own turns and its subagents.
+This repository is a fork of [patlux/pi-antigravity-thin-client](https://github.com/patlux/pi-antigravity-thin-client) by Patrick Wozniak, who designed and wrote the thin client. It adds:
+
+- Messages typed while Antigravity runs a tool reach it at once.
+- Long-running sessions continue after Pi restarts or updates.
+- Long sessions use less memory and idle CPU, and `agy` processes are cleaned up reliably.
+- Fixes for races in background tasks, model discovery and shutdown.
+
+The pending notes in [`.changeset/`](.changeset/) list every change.
+
+The original is itself a fork of [onprs/Pi-Antigravity-Bridge](https://github.com/onprs/Pi-Antigravity-Bridge) (`pi-antigravity-bridge` on npm). The fork removes everything that turns Antigravity into a raw model proxy for Pi's own agent loop or modifies Antigravity's local databases, and adds a display for Antigravity's background tasks, its own turns and its subagents.
 
 > [!WARNING]
 > This package is not made, endorsed or supported by Google or by the upstream author. It follows Google's [Antigravity Terms of Service](https://antigravity.google/terms/) and [FAQ](https://antigravity.google/docs/faq) as updated on 1 December 2026 (see [Staying within what Google allows](#staying-within-what-google-allows)), but Google can interpret or change its terms at any time. You use it at your own risk.
@@ -49,8 +58,10 @@ If Google publishes a different boundary, the package will follow it. Please ope
 ## Install
 
 ```bash
-pi install npm:pi-antigravity-thin-client
+pi install git:github.com/jaedync/pi-antigravity-thin-client
 ```
+
+The npm package `pi-antigravity-thin-client` is the original by patlux. Install only one of the two; to switch, first run `pi remove npm:pi-antigravity-thin-client`.
 
 Do not install it together with `pi-antigravity-bridge`. Both register the same `antigravity` provider and the `/agy` command; remove the original first (`pi remove npm:pi-antigravity-bridge`).
 

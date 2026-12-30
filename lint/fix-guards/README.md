@@ -1,10 +1,10 @@
 # Fix guards
 
-Checks made from repeated fix commits across the owner's repositories. Each rule catches a
+Checks made from repeated fix commits. Each rule catches a
 recurring defect pattern with `ast-grep` and enforces a per-file ratchet.
 
-The command comes from `fix-guards` (`uv tool install -e ~/dev/fix-guards`, installed in
-`~/.local/bin/fixguard`). This directory holds only this repository's configuration and baseline:
+The `fixguard` command is an optional maintainer tool; its tests are skipped where it is not
+installed. This directory holds only this repository's configuration and baseline:
 
 - `fixguard.toml`: the 13 `fixguard` rules active for this repository.
 - `baseline.json`: the recorded site counts per rule and file. Lower counts with

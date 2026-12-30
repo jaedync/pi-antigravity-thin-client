@@ -192,8 +192,9 @@ async function main() {
 	} else if (command === "pack") {
 		const release = plan();
 		mkdirSync(directory, { recursive: true });
-		const [packed] = JSON.parse(
-			run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", resolve(directory)]),
+		// npm 12 prints an object keyed by package name; older versions print an array.
+		const [packed] = Object.values(
+			JSON.parse(run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", resolve(directory)])),
 		);
 		assert.equal(packed.name, PACKAGE);
 		assert.equal(packed.version, release.version);
