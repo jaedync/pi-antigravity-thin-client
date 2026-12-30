@@ -70,6 +70,8 @@ export interface ConfinementClient {
 export interface ConfinementRegistry {
 	readonly clients: Set<ConfinementClient>;
 	readonly sessions: Map<string, Confinement>;
+	/** Where the version before kept what is in `confinedAnchors` now. A /reload can bring its map along. */
+	anchors?: ReadonlyMap<string, { readonly data?: unknown }>;
 }
 
 export function confinementRegistry(): ConfinementRegistry {
@@ -95,6 +97,11 @@ const isAnchor = (value: unknown): value is AgySessionAnchor =>
  * only to main's Pi session, and a subagent goes on after Pi started again. live-work-store.ts prunes the folder.
  */
 export const confinedAnchors = new SessionFile<AgySessionAnchor>(liveWorkDir, ".anchor.json", isAnchor);
+
+export function confinedAnchorOf(piSessionId: string): AgySessionAnchor | undefined {
+	const before = confinementRegistry().anchors?.get(piSessionId)?.data;
+	return confinedAnchors.read(piSessionId)?.value ?? (isAnchor(before) ? before : undefined);
+}
 
 export function sessionConfinement(piSessionId: string): Confinement | undefined {
 	return confinementRegistry().sessions.get(piSessionId);

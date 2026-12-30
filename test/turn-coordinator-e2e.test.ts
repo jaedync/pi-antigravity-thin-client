@@ -4870,6 +4870,19 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const db = new DatabaseSync(dbFile());
 			try { db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?), (?, 15, 3, NULL)").run(steps++, promptStep(...texts), steps++); } finally { db.close(); }
 		};
+		/** Agy goes on by itself, for example when a background task ends. */
+		const background = () => {
+			const db = new DatabaseSync(dbFile());
+			try { db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 101, 3, NULL)").run(steps++); } finally { db.close(); }
+		};
+		const others: Message[] = [];
+		/** One prompt of another Pi session, which has the same agy process. */
+		const askOther = async (content: string) => {
+			others.push({ role: "user", content, timestamp: 1 });
+			const reply = await running.coordinator.streamSimple(TEST_MODEL, normalizeContext({ messages: others, tools: running.tools }), { sessionId: "another" }).result();
+			others.push(reply);
+			return reply;
+		};
 		/** One prompt up to agy's reply: what went to agy and the ACP methods used. Pi's session has only the prompt. */
 		const send = async (content: string, arrives = true, signal?: AbortSignal) => {
 			fs.rmSync(callsLog, { force: true });
@@ -4892,7 +4905,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		};
 		return {
 			session, seen, send, ask, persist,
-			dbFile, agyGets,
+			dbFile, agyGets, background, askOther,
 			whileLocked: async <T>(run: () => Promise<T>): Promise<T> => {
 				const db = new DatabaseSync(dbFile());
 				db.exec("BEGIN EXCLUSIVE");
@@ -4923,7 +4936,7 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 				session.appendMessage({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "output" }], isError: false, timestamp: 1 });
 			},
 			anchors: () => session.getEntries().filter((entry) => entry.type === "custom" && entry.customType === AGY_SESSION_ANCHOR_CUSTOM_TYPE).length,
-			restart: async () => { await running.coordinator.dispose(); running = start(); },
+			restart: async () => { await running.coordinator.dispose(); running = start(); others.length = 0; },
 			end: async () => { await running.coordinator.dispose(); fs.rmSync(root, { recursive: true, force: true }); },
 			/** The same agy session, without opening it again. */
 			goesOnLive: (turn: Awaited<ReturnType<typeof send>>, prompt: string) => {
@@ -5209,6 +5222,27 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 		}
 	});
 
+	it("goes on when agy wrote two prompts late, also after a step of its own, live and after a restart", async () => {
+		for (const restart of [false, true]) {
+			const t = longSession(`later-${restart}`);
+			try {
+				await t.ask("FOLLOWUP_MSG:first");
+				t.session.appendMessage((await t.send("FOLLOWUP_MSG:late", false)).reply);
+				t.background();
+				await t.persist();
+				t.session.appendMessage((await t.send("FOLLOWUP_MSG:later", false)).reply);
+				t.agyGets("FOLLOWUP_MSG:late");
+				await t.persist();
+				t.agyGets("FOLLOWUP_MSG:later");
+				if (restart) await t.restart();
+				const next = await t.ask("FOLLOWUP_MSG:next");
+				assert.deepEqual(next.prompts, [[{ type: "text", text: "FOLLOWUP_MSG:next" }]], next.reply.errorMessage);
+				t.agyGets("FOLLOWUP_MSG:late");
+				t.isRefused(await t.send("FOLLOWUP_MSG:refused"), /got further prompts after it/);
+			} finally { await t.end(); }
+		}
+	});
+
 	it("keeps messages that wait when it trims after a failed turn", async () => {
 		for (const retries of [false, true]) {
 			const t = longSession(`trim-failed-${retries}`);
@@ -5353,6 +5387,22 @@ describe("thin client: continuing an existing Antigravity conversation", () => {
 			const next = await t.ask("FOLLOWUP_MSG:next");
 			assert.equal(next.reply.responseId, t.agySessionId(), next.reply.errorMessage);
 			assert.deepEqual(next.prompts, [["stopped", "next"].map((text) => ({ type: "text", text: `FOLLOWUP_MSG:${text}` }))]);
+		} finally { await t.end(); }
+	});
+
+	it("ends no other session when a conversation does not open", async () => {
+		const t = longSession("shared");
+		try {
+			await t.ask("FOLLOWUP_MSG:first");
+			await t.restart();
+			const other = await t.askOther("FOLLOWUP_MSG:other");
+			assert.equal(other.stopReason, "stop", other.errorMessage);
+			t.failResume(true);
+			t.isTriedAgain(await t.ask("FOLLOWUP_MSG:failed"));
+			t.failResume(false);
+			const after = await t.askOther("FOLLOWUP_MSG:other again");
+			assert.equal(after.responseId, other.responseId, after.errorMessage);
+			t.reattaches({ ...(await t.ask("FOLLOWUP_MSG:next")), prompts: [[{ type: "text", text: "FOLLOWUP_MSG:next" }]] }, "FOLLOWUP_MSG:next");
 		} finally { await t.end(); }
 	});
 

@@ -21,7 +21,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
-import { type Confinement, confinedAnchors, confinedProfile, CUT_OFF_ERROR, NOT_READ_ERROR, sessionConfinement } from "../acp/confinement.ts";
+import { type Confinement, confinedAnchorOf, confinedAnchors, confinedProfile, CUT_OFF_ERROR, NOT_READ_ERROR, sessionConfinement } from "../acp/confinement.ts";
 import { AcpUpdateTrace } from "../acp/update-trace.ts";
 import {
 	AUXILIARY_REFUSED,
@@ -3521,14 +3521,14 @@ export class TurnCoordinator {
 				.filter((m): m is UserMessage => m.role === "user");
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
-			const confinedAnchor = confinement && confinedAnchors.read(params.piSessionKey)?.value;
+			const confinedAnchor = confinement && confinedAnchorOf(params.piSessionKey);
 			// Fork: the branch of Pi's session says nothing about a subagent's.
 			const session = this.activeContext?.sessionManager;
 			const branchEntries = confinement
 				? confinedAnchor ? [anchorEntry(confinedAnchor)] : []
 				: session?.getSessionId?.() === params.piSessionKey ? (session.getBranch?.() ?? []) : [];
-			const isOfAnchor = !confinedAnchor || computeTranscriptDigest(params.visibleMessages.slice(0, confinedAnchor.messageCount)) === confinedAnchor.transcriptDigest;
-			const mayHaveMessages = isOfAnchor && (await this.mayHaveMessages(branchEntries));
+			// Without that branch there are no marks either, so any earlier reply can mean that agy has messages.
+			const mayHaveMessages = confinement ? priorHistory.length > 0 : await this.mayHaveMessages(branchEntries);
 			let anchorMatch =
 				!params.skipAnchorRestore && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({
@@ -3692,7 +3692,7 @@ export class TurnCoordinator {
 						sessionInfo = undefined;
 						// Fork: the conversation is there, so the next request can open it, but not in an agy that still tries to.
 						if (params.signal?.aborted || !this.currentConfig.enableSqliteFork) {
-							if (this.currentConfig.processPerSession) await this.processManager.evict(conn);
+							await this.processManager.retire(conn);
 							throw error;
 						}
 					}
@@ -5750,6 +5750,8 @@ export class TurnCoordinator {
 		// Fork: a confined process serves this one session alone.
 		if (!closed || ledger.conn.profile.confinement) {
 			await this.processManager.evict(ledger.conn);
+		} else {
+			await this.processManager.endRetired(ledger.conn);
 		}
 	}
 }

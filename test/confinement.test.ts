@@ -7,6 +7,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -102,7 +103,7 @@ rl.on("line", (line) => {
     db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(...params.prompt.map((block) => block.text)));
     db.close();
     fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
-    const hold = /HOLD|TOOL/.test(asked);
+    const hold = /HOLD|TOOL/.test(asked) && !asked.includes("Go on");
     if (asked.includes("TOOL")) {
       const tool = { toolCallId: "tool-" + process.pid + "-" + ++toolCalls, name: "run_command", title: "true", kind: "execute", rawInput: { CommandLine: "true" } };
       send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "tool_call", status: "in_progress", ...tool } } });
@@ -168,6 +169,8 @@ async function withCoordinator(
 		/** The copy that runs now. */
 		now(): TurnCoordinator;
 		forget(sessionId: string): void;
+		/** An extension changes what the requests show from now on. */
+		edit(sessionId: string, change: (messages: Message[]) => Message[]): void;
 		/** What went into main's Pi session, and how often its branch was read. */
 		main: { entries: { type: "custom"; customType: string; data: { agySessionId: string } }[]; reads: number };
 	}) => Promise<void>,
@@ -258,6 +261,7 @@ async function withCoordinator(
 				current = start(new AcpProcessManager());
 			},
 			forget: (sessionId) => void histories.delete(sessionId),
+			edit: (sessionId, change) => void histories.set(sessionId, change(histories.get(sessionId) ?? [])),
 			main,
 		});
 	} finally {
@@ -379,6 +383,57 @@ describe("sessions that another extension confines", posix, () => {
 			kill();
 			await goesOn("And on");
 		});
+	});
+
+	it("goes on with a conversation that the version before kept in memory", async () => {
+		await withCoordinator(async ({ dir, prompt, ask, held, reload }) => {
+			const file = path.join(dir, "agent", "cache", "antigravity-live-work", "child.anchor.json");
+			const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
+			confine();
+			const first = await prompt("child");
+			for (const cut of [false, true]) {
+				const turn = cut ? ask("child", "HOLD this") : undefined;
+				if (turn) await held();
+				await reload();
+				await turn;
+				const data: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+				fs.rmSync(file);
+				const registry = confinementRegistry();
+				registry.anchors = new Map([["child", { data }]]);
+				try {
+					confine();
+					const after = await prompt("child", "Go on");
+					assert.equal(after.agySession, first.agySession);
+					assert.equal(after.asked, "Go on");
+				} finally {
+					delete registry.anchors;
+				}
+			}
+		});
+	});
+
+	it("opens no new conversation for a message that agy may have, when nothing tells of it", async () => {
+		for (const [what, change] of [
+			["the database was locked", undefined],
+			["a message was edited", ([, ...rest]: Message[]): Message[] => [{ role: "user", content: "edited", timestamp: 1 }, ...rest]],
+			["a message was left out", ([, ...rest]: Message[]): Message[] => rest],
+		] as const) {
+			await withCoordinator(async ({ dir, config, ask, held, recorded, reload, edit }) => {
+				confinementRegistry().sessions.set("child", confinementOf(dir));
+				edit("child", () => [{ role: "user", content: "a notice", timestamp: 1 }]);
+				const turn = ask("child", "HOLD request");
+				await held();
+				const conversations = path.join(config.geminiDir, "antigravity-cli", "conversations");
+				const db = new DatabaseSync(path.join(conversations, fs.readdirSync(conversations).find((name) => name.endsWith(".db"))!));
+				if (!change) db.exec("BEGIN EXCLUSIVE");
+				try { await reload(); } finally { db.close(); }
+				await turn;
+				if (change) edit("child", change);
+				const next = await ask("child", "Go on");
+				assert.match(next.errorMessage ?? "", /refusing to replay earlier conversation/, what);
+				assert.equal(recorded().filter((text) => text.includes("request")).length, 1, what);
+			});
+		}
 	});
 
 	it("opens no new conversation for a message that agy got, when its conversation is gone", async () => {

@@ -56,8 +56,8 @@ function userContentOf(entry: SessionEntry): UserMessage["content"] | undefined 
 
 /**
  * What the branch tells about the prompts to agy, with places in the branch: the
- * marks after the anchor, the open marks (no reply answers them), and the user
- * messages after the last answer.
+ * marks, which of them are open (no reply answers them), and the user messages
+ * after the last answer.
  */
 function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAnchor) {
 	// Pi leaves out a failed reply before it tries again, and an extension a message of its own.
@@ -67,9 +67,9 @@ function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAn
 	const reply = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant" && !isFailedReply(entry.message) && !leftOut.has(entry.id));
 	const marks = branch.flatMap((entry, place) => {
 		const mark = markOf(entry, anchor.agySessionId);
-		// Agy can write a prompt only after the turn's anchor: then the anchor's checkpoint is without it.
-		const isNew = place > reply || place >= sinceAt || (mark && checkpoint !== undefined && mark.afterStep + 1 >= checkpoint);
-		return mark && isNew ? [{ ...mark, place, open: place > reply }] : [];
+		if (!mark) return [];
+		const texts = mark.blocks.filter((block) => !block.startsWith(IMAGE)).join();
+		return [{ ...mark, texts, place, open: place > reply, isBeforeAnchor: place < sinceAt }];
 	});
 	const messages = branch.flatMap((entry, place) => {
 		const content = place > reply && !leftOut.has(entry.id) ? userContentOf(entry) : undefined;
@@ -87,6 +87,19 @@ function readBranch(branch: readonly SessionEntry[], { anchor, since }: BranchAn
 	return { marks, messages, isRecorded };
 }
 
+type PlacedMark = ReturnType<typeof readBranch>["marks"][number];
+
+/** Finds the mark of each prompt, newest first. Both have the order in which the prompts went out, but agy may not have each one. */
+function pairUp(prompts: readonly AgyPrompt[], marks: readonly PlacedMark[]): { step: number; sent: string; mark: PlacedMark | undefined }[] {
+	let left = marks.length;
+	return prompts.toReversed().map(({ step, texts }) => {
+		const sent = texts.map(hash).join();
+		const found = marks.slice(0, left).findLastIndex((mark) => mark.afterStep < step && mark.texts === sent);
+		if (found !== -1) left = found;
+		return { step, sent, mark: marks[found] };
+	});
+}
+
 /**
  * The user messages of a request that agy does not have yet: of those after the last
  * reply that did not fail. When agy has all of them, Pi tries the newest prompt again.
@@ -101,17 +114,22 @@ export async function unsentMessages(
 ): Promise<readonly UserMessage[] | undefined> {
 	const { marks, messages, isRecorded } = readBranch(branch, at);
 	const anchored = at.anchor.dbCheckpoint?.steps ?? Number.MAX_SAFE_INTEGER;
-	const prompts = await readPrompts(Math.min(anchored, ...marks.flatMap(({ open, afterStep }) => (open ? [afterStep + 1] : []))));
-	if (!prompts) return undefined;
-	const arrived: typeof marks = [];
-	for (const { step, texts } of prompts.toReversed()) {
-		const sent = texts.map(hash).join();
-		const found = marks.findLastIndex((mark) => mark.afterStep < step && mark.blocks.filter((block) => !block.startsWith(IMAGE)).join() === sent);
-		if (found === -1 && step >= anchored) return undefined;
-		if (found === -1) continue;
-		if (marks[found]!.open) arrived.push(marks[found]!);
-		marks.length = found;
+	const readPairs = async (fromStep: number) => {
+		const prompts = await readPrompts(fromStep);
+		return prompts && pairUp(prompts, marks);
+	};
+	const pairs = await readPairs(Math.min(anchored, ...marks.flatMap(({ open, afterStep }) => (open ? [afterStep + 1] : []))));
+	if (!pairs) return undefined;
+	const sinceAnchor = pairs.filter(({ step }) => step >= anchored);
+	if (sinceAnchor.some(({ mark }) => !mark)) return undefined;
+	// Agy can write a prompt to its database only after the turn's anchor. But when an earlier prompt with the
+	// same text then has no mark left, the new one is not of this branch.
+	const late = new Set(sinceAnchor.flatMap(({ sent, mark }) => (mark?.isBeforeAnchor && mark.afterStep + 1 < anchored ? [sent] : [])));
+	if (late.size > 0) {
+		const all = await readPairs(Math.min(...marks.flatMap(({ texts, afterStep }) => (late.has(texts) ? [afterStep + 1] : []))));
+		if (!all || all.some(({ sent, mark }) => !mark && late.has(sent))) return undefined;
 	}
+	const arrived = pairs.flatMap(({ mark }) => (mark?.open ? [mark] : []));
 	const steers = arrived.flatMap((mark) => (mark.early ? [messages.find(({ place, blocks }) => place > mark.place && blocks === mark.blocks.join())] : []));
 	const answered = request.findLastIndex((message) => message.role !== "user" && !isFailedReply(message));
 	const pending = request.slice(answered + 1).filter((message) => message.role === "user");

@@ -1280,6 +1280,8 @@ type PoolSlot =
 export class AcpProcessManager {
 	private readonly slots = new Map<string, PoolSlot>();
 	private readonly disposingConns = new Set<AcpClientConnection>();
+	/** Fork: out of the pool, but other sessions still use them (`retire`). */
+	private readonly retired = new Set<AcpClientConnection>();
 	private readonly sessionCloseTimeoutMs?: number;
 	private readonly orphanedRpcTtlMs?: number;
 	private sharedHandlers: AcpServerHandlers = {};
@@ -1307,6 +1309,7 @@ export class AcpProcessManager {
 	}
 
 	private removeFromPool(target: AcpClientConnection): void {
+		this.retired.delete(target);
 		for (const [key, slot] of this.slots.entries()) {
 			if (slot.conn === target) {
 				if (slot.kind === "initializing") {
@@ -1528,6 +1531,18 @@ export class AcpProcessManager {
 		await this.disposeTracked(target);
 	}
 
+	/** Fork: no session gets this process any more. It ends now, or with the last session that uses it. */
+	async retire(target: AcpClientConnection): Promise<void> {
+		this.removeFromPool(target);
+		if (target.hasActiveSessionsOrPendingRpcs) this.retired.add(target);
+		else await this.disposeTracked(target);
+	}
+
+	/** Fork: a session on this process has ended. */
+	async endRetired(target: AcpClientConnection): Promise<void> {
+		if (this.retired.has(target)) await this.retire(target);
+	}
+
 	/** Fork: ends the processes that the confinement `id` started, also one that still initializes. */
 	async evictConfined(id: string): Promise<void> {
 		const confined = [...this.slots.values()].filter(({ conn }) => conn.profile.confinement?.id === id);
@@ -1555,6 +1570,9 @@ export class AcpProcessManager {
 				idle.push(slot.conn);
 			}
 		}
+		for (const conn of this.retired) {
+			if (!inUse(conn) && !conn.hasOpenWork) idle.push(conn);
+		}
 		await Promise.allSettled(idle.map((conn) => this.evict(conn)));
 		return idle.length;
 	}
@@ -1568,9 +1586,10 @@ export class AcpProcessManager {
 			}
 			connections.add(slot.conn);
 		}
-		for (const conn of this.disposingConns) {
+		for (const conn of [...this.disposingConns, ...this.retired]) {
 			connections.add(conn);
 		}
+		this.retired.clear();
 		this.slots.clear();
 		await Promise.allSettled(Array.from(connections, (conn) => this.disposeTracked(conn)));
 	}
