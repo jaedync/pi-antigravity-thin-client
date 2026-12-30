@@ -103,6 +103,7 @@ rl.on("line", (line) => {
     db.prepare("INSERT INTO steps SELECT MAX(idx) + 1, 14, 3, ? FROM steps").run(promptStep(...params.prompt.map((block) => block.text)));
     db.close();
     fs.appendFileSync(path.join(conversations, "recorded"), asked + "\\n");
+    if (asked === "DIE") process.exit(1);
     const hold = /HOLD|TOOL/.test(asked) && !asked.includes("Go on");
     if (asked.includes("TOOL")) {
       const tool = { toolCallId: "tool-" + process.pid + "-" + ++toolCalls, name: "run_command", title: "true", kind: "execute", rawInput: { CommandLine: "true" } };
@@ -434,6 +435,14 @@ describe("sessions that another extension confines", posix, () => {
 				assert.equal(recorded().filter((text) => text.includes("request")).length, 1, what);
 			});
 		}
+	});
+
+	it("opens no new conversation for a message of an unconfined session that is not main's", async () => {
+		await withCoordinator(async ({ ask, recorded }) => {
+			assert.equal((await ask("another", "DIE")).stopReason, "error");
+			assert.match((await ask("another", "Go on")).errorMessage ?? "", /refusing to replay earlier conversation/);
+			assert.deepEqual(recorded(), ["DIE", ""]);
+		});
 	});
 
 	it("opens no new conversation for a message that agy got, when its conversation is gone", async () => {

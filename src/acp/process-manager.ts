@@ -1326,6 +1326,7 @@ export class AcpProcessManager {
 
 	get hasLiveProcesses(): boolean {
 		this.pruneDeadPoolEntries();
+		if (this.retired.size > 0) return true;
 		for (const slot of this.slots.values()) {
 			if (slot.kind === "ready" && slot.conn.isAlive) {
 				return true;

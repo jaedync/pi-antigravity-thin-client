@@ -3522,13 +3522,12 @@ export class TurnCoordinator {
 
 			const priorProjection = inspectTrafficOptProjectionState(priorHistory);
 			const confinedAnchor = confinement && confinedAnchorOf(params.piSessionKey);
-			// Fork: the branch of Pi's session says nothing about a subagent's.
-			const session = this.activeContext?.sessionManager;
-			const branchEntries = confinement
-				? confinedAnchor ? [anchorEntry(confinedAnchor)] : []
-				: session?.getSessionId?.() === params.piSessionKey ? (session.getBranch?.() ?? []) : [];
-			// Without that branch there are no marks either, so any earlier reply can mean that agy has messages.
-			const mayHaveMessages = confinement ? priorHistory.length > 0 : await this.mayHaveMessages(branchEntries);
+			// Fork: the branch of Pi's session says nothing about a subagent's, or about another session.
+			const session = confinement ? undefined : this.activeContext?.sessionManager;
+			const branch = session?.getSessionId?.() === params.piSessionKey ? session.getBranch?.() : undefined;
+			const branchEntries = branch ?? (confinedAnchor ? [anchorEntry(confinedAnchor)] : []);
+			// Without a branch there are no marks either, so any earlier reply can mean that agy has messages.
+			const mayHaveMessages = branch ? await this.mayHaveMessages(branch) : priorHistory.length > 0;
 			let anchorMatch =
 				!params.skipAnchorRestore && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({

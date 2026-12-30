@@ -19,13 +19,11 @@ function conversation(agySessionId = "agy") {
 	const session = SessionManager.inMemory("/tmp");
 	const agy: AgyPrompt[] = [];
 	let steps = 0;
-	/** How often a text went out to agy, less how often its database has it. */
-	const open = new Map<string, number>();
-	const counts = (texts: readonly string[], by: number) => open.set(texts.join("\n"), (open.get(texts.join("\n")) ?? 0) + by);
+	const sent: { after: number; texts: readonly string[] }[] = [];
 	/** Prompts that agy has, but did not write to its database yet. It writes in their order. */
 	const waiting: string[][] = [];
 	const agyWrites = () => { for (const texts of waiting.splice(0)) { agy.push({ step: steps++, texts }); steps++; } };
-	const agyGets = (texts: string[]) => { agyWrites(); counts(texts, -1); agy.push({ step: steps++, texts }); };
+	const agyGets = (texts: string[]) => { agyWrites(); agy.push({ step: steps++, texts }); };
 	const reply = (stopReason: AssistantMessage["stopReason"] = "stop") => (steps++, session.appendMessage({
 		role: "assistant", content: [text("reply")], api: "antigravity-acp", provider: ANTIGRAVITY_PROVIDER_ID, model: "m", stopReason, timestamp: 1,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -38,8 +36,15 @@ function conversation(agySessionId = "agy") {
 		session, agyGets, agyWrites, reply, anchor,
 		/** A step that agy takes on its own. */
 		background: () => void steps++,
-		/** Agy's database has this text more often than it went out from here. */
-		isOfAnother: (value: string) => (open.get(value) ?? 0) < 0,
+		/** No order of losses explains what agy's database has with what went out from here. */
+		hasAnothers: () => {
+			let from = 0;
+			return !agy.every(({ step, texts }) => {
+				const at = sent.findIndex((one, index) => index >= from && one.after < step && one.texts.join("\n") === texts.join("\n"));
+				from = at + 1;
+				return at !== -1;
+			});
+		},
 		types: (value: string | UserMessage) => session.appendMessage(message(value)),
 		/** Pi tries again after this. */
 		fails: (anchored = false) => {
@@ -52,8 +57,8 @@ function conversation(agySessionId = "agy") {
 			const blocks = convertUserMessagesToPromptBlocks(messages.map(message));
 			session.appendCustomEntry(AGY_PROMPT_CUSTOM_TYPE, promptMark(to, blocks, steps - 1, early));
 			const texts = blocks.flatMap((block) => (block.type === "text" ? [block.text] : []));
-			counts(texts, 1);
-			if (arrives && late) { counts(texts, -1); waiting.push(texts); }
+			if (to === agySessionId) sent.push({ after: steps - 1, texts });
+			if (arrives && late) waiting.push(texts);
 			else if (arrives) agyGets(texts);
 		},
 		/** What goes out next of the request that Pi makes from its session. */
@@ -208,6 +213,14 @@ describe("the messages that agy does not have yet", async () => {
 		assert.equal(await c.unsent("next"), undefined, "another client sent the same text");
 	});
 
+	it("cannot be told when another client sent the text of an earlier prompt that never arrived", async () => {
+		const c = conversation();
+		c.types("continue"); c.sends(["continue"], { arrives: false }); c.reply("error"); c.anchor();
+		c.types("more"); c.sends(["continue", "more"]); c.reply(); c.anchor();
+		c.agyGets(["continue"]);
+		assert.equal(await c.unsent("next"), undefined);
+	});
+
 	it("are right after any order of events", async () => {
 		let seed = 7;
 		const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
@@ -267,7 +280,7 @@ describe("the messages that agy does not have yet", async () => {
 			const other = ["of another one", "a", "b"][random(3)]!;
 			c.agyGets([other]);
 			// A prompt with the text of one that never arrived can be that one.
-			if (c.isOfAnother(other)) assert.equal(await c.unsent("a"), undefined, `run ${run}, ${other}`);
+			if (c.hasAnothers()) assert.equal(await c.unsent("a"), undefined, `run ${run}, ${other}`);
 		}
 	});
 });
