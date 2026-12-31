@@ -37,6 +37,12 @@ export const startsWith = (users: readonly UserMessage[], { count, digest }: Fir
 export const withPrompt = ({ had, sent }: ConfinedProgress, prompt: readonly AcpPromptBlock[], has: FirstMessages): ConfinedProgress =>
 	({ had, sent: [...sent, { text: sentText(prompt), has }] });
 
+/** The user messages that no prompt has taken to agy yet, such as one whose turn was stopped too early. Undefined when an earlier message changed. */
+export function notPrompted(users: readonly UserMessage[], { had, sent }: ConfinedProgress): UserMessage[] | undefined {
+	const has = sent.at(-1)?.has ?? had;
+	return startsWith(users, has) ? users.slice(has.count) : undefined;
+}
+
 /** agy answered the newest prompt, so it has all messages, also when its database is behind. */
 export function answered({ had, sent }: ConfinedProgress): ConfinedProgress {
 	const has = sent.at(-1)?.has ?? had;

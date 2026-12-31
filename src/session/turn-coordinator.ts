@@ -118,7 +118,7 @@ import {
 	type SqliteDbCheckpoint,
 } from "./checkpoint-sync.ts";
 import { checkAgyConversationSinceAnchor, countUserInputStepsSince, hasSteps, readPromptsSince } from "./agy-resume.ts";
-import { answered, type FirstMessages, firstMessages, progressAfterwards, progressWhileOurs, startsWith, usersOf, withPrompt } from "./confined-progress.ts";
+import { answered, type FirstMessages, firstMessages, notPrompted, progressAfterwards, progressWhileOurs, startsWith, usersOf, withPrompt } from "./confined-progress.ts";
 import { isAgyOwnedMirrorStep } from "./aborted-agy-turn.ts";
 import { anchorIn, branchAnchor } from "./branch-anchor.ts";
 import { AGY_PROMPT_CUSTOM_TYPE, type AgyPrompt, hasMark, promptMark, unsentMessages } from "./prompt-mark.ts";
@@ -2448,7 +2448,9 @@ export class TurnCoordinator {
 		if (lastFailedAssistantIdx === -1 || lastFailedAssistantIdx >= delta.length - 1) {
 			return undefined;
 		}
-		const trailingUsers = delta.slice(lastFailedAssistantIdx + 1);
+		// Fork: a turn can stop before its prompt goes out, and the progress of a confined session tells that.
+		const unsent = ledger.confinedAnchor && notPrompted(usersOf(visibleMessages), ledger.confinedAnchor.progress);
+		const trailingUsers = unsent ?? delta.slice(lastFailedAssistantIdx + 1);
 		if (!trailingUsers.every((m): m is UserMessage => m.role === "user")) {
 			return undefined;
 		}
@@ -3539,8 +3541,10 @@ export class TurnCoordinator {
 			const session = confinement ? undefined : this.activeContext?.sessionManager;
 			const branch = session?.getSessionId?.() === params.piSessionKey ? session.getBranch?.() : undefined;
 			const branchEntries = branch ?? (confinedAnchor ? [anchorEntry(confinedAnchor)] : []);
-			// Without a branch there are no marks either, so any earlier reply can mean that agy has messages.
-			const mayHaveMessages = branch ? await this.mayHaveMessages(branch) : priorHistory.length > 0;
+			// Without a branch there are no marks either. A reply names agy's conversation before its prompt goes out.
+			const mayHaveMessages = branch
+				? await this.mayHaveMessages(branch)
+				: priorHistory.length > 0 && (confinedAnchor !== undefined || priorHistory.some((message) => message.role === "assistant" && message.responseId !== undefined));
 			let anchorMatch =
 				!params.skipAnchorRestore && pendingUserMessages.length > 0
 					? findBranchAnchorForHistory({

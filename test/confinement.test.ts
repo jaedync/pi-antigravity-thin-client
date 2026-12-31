@@ -650,6 +650,30 @@ describe("sessions that another extension confines", posix, () => {
 		}
 	});
 
+	it("gives a message whose turn was stopped before it went out to agy with the next message", async () => {
+		for (const before of [[], ["Go 1"]]) {
+			for (const end of ["", "reload", "kill"] as const) {
+				await withCoordinator(async ({ dir, ask, reload, kill, recorded }) => {
+					const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
+					confine();
+					for (const message of before) await ask("child", message);
+					if (before.length > 0) await anchored(dir, "child", 2);
+					for (const message of ["Go early", "Go early too"]) {
+						const { stopReason } = await ask("child", message, undefined, AbortSignal.abort());
+						assert.equal(stopReason, "aborted");
+					}
+					assert.deepEqual(recorded(), [...before, ""]);
+					if (end === "reload") await reload();
+					else if (end === "kill") kill();
+					if (end !== "") confine();
+					const { stopReason, errorMessage } = await ask("child", "Go 2");
+					assert.equal(stopReason, "stop", `${before.length} ${end}: ${errorMessage}`);
+					assert.deepEqual(recorded(), [...before, "Go early|Go early too|Go 2", ""], `${before.length} ${end}`);
+				});
+			}
+		}
+	});
+
 	it("gives an instruction that agy did not read to it with the next message", async () => {
 		await withCoordinator(async ({ dir, prompt, ask, held, reload, recorded }) => {
 			const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
@@ -930,12 +954,13 @@ describe("any order of failures and ends of a subagent", posix, () => {
 				const hasRecorded = (message: string) => all().includes(message);
 				let conversation: string | undefined;
 				for (let step = 0; step < 16; step++) {
-					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "LAG", "HOLD", "UNREAD", "TOOL"][next(10)]!;
+					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "LAG", "HOLD", "UNREAD", "TOOL", "EARLY"][next(11)]!;
 					const end = ["", "", "reload", "release", "kill"][next(5)]!;
 					const message = `${kind} ${step}`;
 					steps.push(`${message} ${end}`);
 					const waits = kind === "HOLD" || kind === "UNREAD";
 					const stop = new AbortController();
+					if (kind === "EARLY") stop.abort(); // The user stops the turn before its prompt goes out.
 					const turn = kind === "TOOL" ? runTool("child", message) : ask("child", message, undefined, stop.signal);
 					if (waits) await held();
 					else {
@@ -952,7 +977,7 @@ describe("any order of failures and ends of a subagent", posix, () => {
 					if (end !== "") confine();
 					const answer = await turn;
 					conversation ??= answer.responseId;
-					assert.equal(answer.responseId, conversation, what());
+					if (kind !== "EARLY") assert.equal(answer.responseId, conversation, what());
 					arrives.push(message);
 					// A living agy that refused a message, or did not read one before the user stopped it, does not get it again.
 					// Neither does one that answered it, also when it ended before it recorded the message.
