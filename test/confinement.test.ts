@@ -674,6 +674,30 @@ describe("sessions that another extension confines", posix, () => {
 		}
 	});
 
+	it("gives a message that a killed process left unread to agy, also when the next turn stops too early", async () => {
+		await withCoordinator(async ({ dir, ask, held, kill, recorded }) => {
+			const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
+			confine();
+			await ask("child", "Go 1");
+			await anchored(dir, "child", 2);
+			const stop = new AbortController();
+			const turn = ask("child", "UNREAD 2", undefined, stop.signal);
+			await held();
+			kill();
+			stop.abort();
+			await turn;
+			confine();
+			const early = new AbortController();
+			const third = ask("child", "slow 3", "slow", early.signal);
+			await held(); // The process runs again, and the prompt has not gone out.
+			early.abort();
+			assert.equal((await third).stopReason, "aborted");
+			const { stopReason, errorMessage } = await ask("child", "Go 4");
+			assert.equal(stopReason, "stop", errorMessage);
+			assert.deepEqual(recorded(), ["Go 1", "UNREAD 2|slow 3|Go 4", ""]);
+		});
+	});
+
 	it("gives an instruction that agy did not read to it with the next message", async () => {
 		await withCoordinator(async ({ dir, prompt, ask, held, reload, recorded }) => {
 			const confine = () => confinementRegistry().sessions.set("child", confinementOf(dir));
@@ -954,14 +978,15 @@ describe("any order of failures and ends of a subagent", posix, () => {
 				const hasRecorded = (message: string) => all().includes(message);
 				let conversation: string | undefined;
 				for (let step = 0; step < 16; step++) {
-					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "LAG", "HOLD", "UNREAD", "TOOL", "EARLY"][next(11)]!;
+					const kind = ["Go", "Go", "DIE", "QUOTA", "REJECT", "LATE", "LAG", "HOLD", "UNREAD", "TOOL", "EARLY", "SLOW"][next(12)]!;
 					const end = ["", "", "reload", "release", "kill"][next(5)]!;
 					const message = `${kind} ${step}`;
 					steps.push(`${message} ${end}`);
-					const waits = kind === "HOLD" || kind === "UNREAD";
+					const waits = kind === "HOLD" || kind === "UNREAD" || kind === "SLOW";
 					const stop = new AbortController();
-					if (kind === "EARLY") stop.abort(); // The user stops the turn before its prompt goes out.
-					const turn = kind === "TOOL" ? runTool("child", message) : ask("child", message, undefined, stop.signal);
+					// The user stops the turn before its prompt goes out: before its process runs, or after.
+					if (kind === "EARLY") stop.abort();
+					const turn = kind === "TOOL" ? runTool("child", message) : ask("child", message, kind === "SLOW" ? "slow" : undefined, stop.signal);
 					if (waits) await held();
 					else {
 						const { stopReason, errorMessage } = await turn;
@@ -977,7 +1002,7 @@ describe("any order of failures and ends of a subagent", posix, () => {
 					if (end !== "") confine();
 					const answer = await turn;
 					conversation ??= answer.responseId;
-					if (kind !== "EARLY") assert.equal(answer.responseId, conversation, what());
+					if (kind !== "EARLY" && kind !== "SLOW") assert.equal(answer.responseId, conversation, what());
 					arrives.push(message);
 					// A living agy that refused a message, or did not read one before the user stopped it, does not get it again.
 					// Neither does one that answered it, also when it ended before it recorded the message.

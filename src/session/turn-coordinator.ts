@@ -3557,6 +3557,7 @@ export class TurnCoordinator {
 						})
 					: ({ kind: "none" } as const);
 			let unsent: readonly UserMessage[] = pendingUserMessages;
+			let caughtUp: Pick<ConfinedAnchor, "dbCheckpoint" | "progress"> | undefined;
 
 			// 自愈校验：若历史锚点指向的本地库缺失 trajectory_metadata_blob（以及 pi-tools 模式下的 pi-bridge 规格），
 			// 跳过直接恢复/分叉，改由路径 3 通过官方模板重建，防止回退或加载受损裸库。
@@ -3602,9 +3603,12 @@ export class TurnCoordinator {
 					} else {
 						// Fork: when Pi was killed in the middle of a turn, the prompts are of this branch.
 						const at = branch && branchAnchor(branch);
-						const progress = anchor.progress && progressAfterwards(anchor.progress, (await readPromptsSince(this.currentConfig, anchor.agySessionId, saved.steps)) ?? []);
+						const recorded = (anchor.progress && (await readPromptsSince(this.currentConfig, anchor.agySessionId, saved.steps))) ?? [];
+						const progress = anchor.progress && progressAfterwards(anchor.progress, recorded);
 						const users = usersOf(params.visibleMessages);
 						const rest = progress && startsWith(users, progress.had) ? users.slice(progress.had.count) : undefined;
+						// The process that wrote there ended. What it did not record goes out again, also when this turn stops too early.
+						if (progress && rest && current && recorded.every(({ step }) => step < current.steps)) caughtUp = { dbCheckpoint: current, progress: { had: progress.had, sent: [] } };
 						const left = at?.anchor === anchor
 							? await unsentMessages(params.visibleMessages, branch!, at, (step) => readPromptsSince(this.currentConfig, anchor.agySessionId, step), this.prompted.get(anchor.agySessionId)?.isAlive)
 							// When agy has all of them, Pi tries the newest prompt again.
@@ -3937,9 +3941,10 @@ export class TurnCoordinator {
 			boundToLedger = true;
 			if (confinement) {
 				const resumed = priorHistoryRestored && anchorMatch.kind === "exact" ? anchorMatch.anchor : undefined;
-				const dbCheckpoint = resumed?.dbCheckpoint ?? (await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId, [])) ?? EMPTY_CHECKPOINT;
+				const from = resumed && { ...resumed, ...caughtUp };
+				const dbCheckpoint = from?.dbCheckpoint ?? (await captureSqliteCheckpoint(this.currentConfig, ledger.agySessionId, [])) ?? EMPTY_CHECKPOINT;
 				const users = usersOf(params.visibleMessages);
-				const progress = resumed?.progress ?? { had: firstMessages(users, resumed ? users.length - unsent.length : 0), sent: [] };
+				const progress = from?.progress ?? { had: firstMessages(users, from ? users.length - unsent.length : 0), sent: [] };
 				ledger.confinedAnchor = { ...this.anchorOf(ledger, dbCheckpoint), dbCheckpoint, progress };
 			}
 			updateAntigravityStatusBar(
